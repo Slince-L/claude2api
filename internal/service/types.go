@@ -72,18 +72,22 @@ type SseEvent struct {
 
 // Prompt 是协议适配层交给上游实现的输入。
 type Prompt struct {
-	Text         string
-	Images       []string
-	RawRequest   json.RawMessage
-	ForceInline  bool
-	MaxTokens    int
-	Temperature  *float64
-	TopP         *float64
-	Stop         []string
-	Context      context.Context
-	ParentUUID   string
-	Session      *SessionInput
-	HideThinking bool
+	Text                string
+	Images              []string
+	RawRequest          json.RawMessage
+	ForceInline         bool
+	MaxTokens           int
+	Temperature         *float64
+	TopP                *float64
+	Stop                []string
+	Context             context.Context
+	ParentUUID          string
+	Session             *SessionInput
+	HideThinking        bool
+	OutputValid         func(string) bool
+	ResetOutput         func()
+	RecoveryAttempt     bool
+	RecoveryInstruction string
 }
 
 type CompletionResult struct {

@@ -263,6 +263,12 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		turn := prompt
 		turn.Context = ctx
 		turn.ParentUUID = session.ParentUUID
+		turn.ResetOutput = func() {
+			rawOutput.Reset()
+			if prompt.ResetOutput != nil {
+				prompt.ResetOutput()
+			}
+		}
 		if input.Render != nil {
 			turn.Text, runErr = input.Render(marshalHistory(newMessages))
 		}

@@ -121,6 +121,15 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 	_ = json.Unmarshal(prompt.RawRequest, &request)
 	hideThinking := endpoint == "messages" && len(request.Tools) == 0
 	stripper := &thinkingStripper{}
+	if hideThinking {
+		prompt.OutputValid = func(raw string) bool { return strings.TrimSpace(stripThinkingTags(raw)) != "" }
+		prompt.ResetOutput = func() {
+			output.Reset()
+			stripper = &thinkingStripper{}
+			filter = newOutputFilter(prompt.Stop, prompt.MaxTokens)
+			firstSeen = false
+		}
+	}
 	write := func(text string) {
 		if text == "" {
 			return

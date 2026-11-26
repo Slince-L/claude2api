@@ -199,6 +199,21 @@ func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prom
 	firstTokenMs := int64(0)
 	firstSeen := false
 	var output strings.Builder
+	if endpoint == "messages" {
+		prompt.RecoveryInstruction = "Complete the pending latest user request in this conversation now. Your previous turn contained no final answer or external tool call. Return exactly one terminal block: <tool_calls>[{\"name\":\"declared tool name\",\"arguments\":{}}]</tool_calls> when an external tool is needed, or <final_answer>the answer</final_answer>. Never output <think>, internal reasoning, a plan to answer later, or fabricated tool results. Use only the external tools declared earlier."
+		prompt.OutputValid = func(raw string) bool {
+			parsed := parseMessagesToolOutput(raw)
+			return parsed.IsToolCall() || strings.TrimSpace(parsed.FinalAnswer) != ""
+		}
+		prompt.ResetOutput = func() {
+			if parser.openBlock != "" {
+				onEvent(TaggedStreamEvent{Type: EventBlockEnd, BlockType: parser.openBlock})
+			}
+			output.Reset()
+			parser = NewTaggedStreamParser()
+			firstSeen = false
+		}
+	}
 	res, err := runner.Complete(model, prompt, func(t string) {
 		if t != "" && !firstSeen {
 			firstSeen = true

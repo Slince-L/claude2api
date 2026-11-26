@@ -129,12 +129,25 @@ func deliveredAssistant(prompt service.Prompt, output string) json.RawMessage {
 
 // 标签协议降级时也过滤思考，不能把整段内部输出当作最终回答。
 func parseMessagesToolOutput(raw string) TaggedOutput {
-	parsed, err := ParseTaggedOutput(raw)
-	if err == nil {
-		parsed.Thinking = ""
-		return parsed
+	// 使用与流式同一解析器，只接收思考之外的终结内容，避免持久历史与已发工具调用不一致。
+	parser := NewTaggedStreamParser()
+	events, _ := parser.Feed(raw)
+	tail, _ := parser.Finish()
+	events = append(events, tail...)
+	var visible strings.Builder
+	var calls []TaggedToolCall
+	for _, event := range events {
+		if event.BlockType == BlockThinking {
+			continue
+		}
+		if event.Type == EventToolCall {
+			calls = append(calls, TaggedToolCall{Name: event.Name, Arguments: event.Arguments})
+		}
+		if event.Type == EventBlockDelta {
+			visible.WriteString(event.Text)
+		}
 	}
-	return ParseTaggedOutputTolerant(stripThinkingTags(raw))
+	return TaggedOutput{ToolCalls: calls, FinalAnswer: strings.TrimSpace(visible.String()), HasFinal: len(calls) == 0}
 }
 
 func sessionToolID(prompt service.Prompt, index int) string {

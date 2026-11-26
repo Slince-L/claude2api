@@ -442,10 +442,36 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	idleTimer := time.AfterFunc(90*time.Second, func() { _ = rawBody.Close() })
 	defer idleTimer.Stop()
 	resp.Body = CaptureAccountUsage(&idleResponseBody{ReadCloser: rawBody, timer: idleTimer}, record, inputTokens)
-	parseErr := parseCompletionSSEVisible(resp.Body, onText, &claudeAI.LastCompletion, prompt.HideThinking)
+	var emitted strings.Builder
+	parseErr := parseCompletionSSEVisible(resp.Body, func(text string) {
+		emitted.WriteString(text)
+		if onText != nil {
+			onText(text)
+		}
+	}, &claudeAI.LastCompletion, prompt.HideThinking)
 	// 关闭采集流并等待采集 goroutine 结束：返回后 record 不再被并发写入，
 	// 调用日志可以安全读取 token 数与成功标记。
 	_ = resp.Body.Close()
+	// 上游有时完整结束却只给出思考。只在未产生可见结果时续接一次，不能循环重试或泄漏思考。
+	if parseErr == nil && prompt.HideThinking && prompt.OutputValid != nil && !prompt.OutputValid(emitted.String()) && !prompt.RecoveryAttempt && claudeAI.LastCompletion.Completed && claudeAI.LastCompletion.AssistantUUID != "" {
+		followup := prompt
+		followup.RecoveryAttempt = true
+		followup.ParentUUID = claudeAI.LastCompletion.AssistantUUID
+		followup.Text = "Complete the pending latest user request in this conversation now. Your previous turn contained no final answer. Return only the final answer, without thinking tags, internal reasoning, or a plan to answer later."
+		if prompt.RecoveryInstruction != "" {
+			followup.Text = prompt.RecoveryInstruction
+		}
+		if prompt.ResetOutput != nil {
+			prompt.ResetOutput()
+		}
+		slog.Warn("[API] 上游仅返回内部内容，追加一次有界纠正", "model", model)
+		status, next, recoveryErr := claudeAI.SendMessage(email, convID, model, followup, nil, nil, onText)
+		if next != nil {
+			next.OutputTokens += record.OutputTokens
+			next.ThinkingTokens += record.ThinkingTokens
+		}
+		return status, next, recoveryErr
+	}
 	return 200, record, parseErr
 }
 
