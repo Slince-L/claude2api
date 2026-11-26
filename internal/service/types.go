@@ -51,10 +51,12 @@ func (account ClaudeAccount) UserInfo() *UserInfo {
 
 // SseEvent 是 completion SSE 事件。
 type SseEvent struct {
-	Type    string `json:"type"`
-	Message struct {
+	Type       string `json:"type"`
+	StopReason string `json:"stop_reason"`
+	Message    struct {
 		UUID       string `json:"uuid"`
 		ParentUUID string `json:"parent_uuid"`
+		StopReason string `json:"stop_reason"`
 	} `json:"message"`
 	ContentBlock struct {
 		Type string `json:"type"`
@@ -64,6 +66,7 @@ type SseEvent struct {
 		Text        string `json:"text"`
 		Thinking    string `json:"thinking"`
 		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
 	Error struct {
 		Message string `json:"message"`
@@ -116,7 +119,15 @@ type SessionInput struct {
 type CompletionState struct {
 	AssistantUUID string
 	ParentUUID    string
+	StopReason    string
 	Completed     bool
+}
+
+// UpstreamRefusalError 表示上游明确拒绝本轮输入，不能按账号故障换号重试。
+type UpstreamRefusalError struct{}
+
+func (*UpstreamRefusalError) Error() string {
+	return "上游网页模型拒绝了本轮请求（stop_reason=refusal），请检查本轮输入与工具上下文"
 }
 
 type CompletionError struct {

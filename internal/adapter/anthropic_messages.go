@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -255,12 +256,30 @@ func (s *messageStream) stop(reason string, usage repository.TextUsage) {
 	s.event("message_stop", gin.H{"type": "message_stop"})
 }
 
+// 网页拒绝没有可交付正文，必须返回协议错误，不能伪装成助手文本诱导客户端继续重试。
+func messagesRefusalResponse(c *gin.Context, stream *messageStream, err error) bool {
+	var refusal *service.UpstreamRefusalError
+	if !errors.As(err, &refusal) {
+		return false
+	}
+	payload := gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": refusal.Error()}}
+	if stream != nil {
+		stream.event("error", payload)
+	} else {
+		c.JSON(http.StatusBadRequest, payload)
+	}
+	return true
+}
+
 func anthropicStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream := newMessageStream(c, model)
 	stream.open(gin.H{"type": "text", "text": ""})
 	_, usage, err := runAndCollect("messages", model, true, prompt, func(text string) {
 		stream.delta(gin.H{"type": "text_delta", "text": text})
 	})
+	if messagesRefusalResponse(c, stream, err) {
+		return
+	}
 	stop := "end_turn"
 	if err != nil {
 		stream.delta(gin.H{"type": "text_delta", "text": "\n[错误] " + err.Error()})
@@ -275,6 +294,9 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 	// 完整解析工具标签，避免思考文本先耗尽输出预算后留下半截协议。
 	raw, usage, err := runTaggedOutput("messages", model, false, prompt, func(TaggedStreamEvent) {})
 	if err != nil {
+		if messagesRefusalResponse(c, nil, err) {
+			return
+		}
 		apiError(c, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -349,6 +371,9 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 			stream.close()
 		}
 	})
+	if messagesRefusalResponse(c, stream, err) {
+		return
+	}
 	if err == nil && !visibleBlock {
 		err = fmt.Errorf("模型本轮没有返回正文，请重试")
 	}

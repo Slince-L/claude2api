@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -201,6 +202,11 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 			return res, nil
 		}
 		lastErr = err
+		var refusal *UpstreamRefusalError
+		if errors.As(err, &refusal) {
+			// 请求被上游明确拒绝与账号健康无关，避免换号重复提交同一输入。
+			return res, &CompletionError{StatusCode: code, Err: err}
+		}
 		if emitted {
 			slog.Warn("[API] 流式输出中途失败，已输出部分内容，不再重试", "email", email, "err", err)
 			return res, &CompletionError{StatusCode: code, Err: fmt.Errorf("流式输出中断: %w", err)}

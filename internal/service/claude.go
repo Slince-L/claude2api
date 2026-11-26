@@ -452,6 +452,12 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	// 关闭采集流并等待采集 goroutine 结束：返回后 record 不再被并发写入，
 	// 调用日志可以安全读取 token 数与成功标记。
 	_ = resp.Body.Close()
+	var refusal *UpstreamRefusalError
+	if errors.As(parseErr, &refusal) {
+		// 明确拒绝不是空输出故障，不能追加纠正请求或让号池继续重试。
+		record.Success = false
+		return fhttp.StatusBadRequest, record, parseErr
+	}
 	// 上游有时完整结束却只给出思考。只在未产生可见结果时续接一次，不能循环重试或泄漏思考。
 	if parseErr == nil && prompt.HideThinking && prompt.OutputValid != nil && !prompt.OutputValid(emitted.String()) && !prompt.RecoveryAttempt && claudeAI.LastCompletion.Completed && claudeAI.LastCompletion.AssistantUUID != "" {
 		followup := prompt
@@ -507,6 +513,7 @@ func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *Comple
 	useToolEnd := false
 	nextLanguage := false
 	completed := false
+	stopReason := ""
 	language := "md"
 
 	emit := func(s string) {
@@ -530,6 +537,15 @@ func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *Comple
 		if ev.Type == "message_start" && state != nil {
 			state.AssistantUUID = ev.Message.UUID
 			state.ParentUUID = ev.Message.ParentUUID
+		}
+		// 网页终止原因可能位于增量或终止事件；保留原值，不能把 refusal 当作普通空回答。
+		for _, reason := range []string{ev.Message.StopReason, ev.Delta.StopReason, ev.StopReason} {
+			if reason != "" {
+				stopReason = reason
+				if state != nil {
+					state.StopReason = reason
+				}
+			}
 		}
 		if ev.Type == "message_stop" {
 			completed = true
@@ -621,6 +637,9 @@ func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *Comple
 	}
 	if !completed {
 		return errors.New("网页响应在完成标记前中断，请重试此轮")
+	}
+	if stopReason == "refusal" {
+		return &UpstreamRefusalError{}
 	}
 	return nil
 }

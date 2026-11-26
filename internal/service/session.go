@@ -299,6 +299,11 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 			break
 		}
 		lease.Unlock()
+		var refusal *UpstreamRefusalError
+		if errors.As(runErr, &refusal) {
+			// 拒绝与账号可用性无关，不标记冷却，也不迁移到其他账号再次提交。
+			break
+		}
 		markSessionAccountFailure(account, res.StatusCode, runErr)
 		if rawOutput.Len() > 0 {
 			break
@@ -315,6 +320,10 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		session.LastError = runErr.Error()
 		_ = saveCurrentSession(session)
 		_ = repository.AddSessionEvent(&repository.SessionEvent{SessionID: session.ID, Kind: "request_failed", Reason: session.LastError})
+		var refusal *UpstreamRefusalError
+		if errors.As(runErr, &refusal) {
+			return res, &CompletionError{StatusCode: 400, Err: runErr}
+		}
 		return res, &CompletionError{StatusCode: 502, Err: runErr}
 	}
 	// 协议层构造好已交付历史后再提交；这样截断、工具转换与网页历史分别可追踪。

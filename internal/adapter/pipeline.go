@@ -173,6 +173,9 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt) (string, repository.TextUsage, bool) {
 	text, usage, err := runAndCollect(endpoint, model, false, prompt, nil)
 	if err != nil {
+		if endpoint == "messages" && messagesRefusalResponse(c, nil, err) {
+			return text, usage, false
+		}
 		code := http.StatusBadGateway
 		var upstream *service.CompletionError
 		if errors.As(err, &upstream) && upstream.StatusCode >= 400 {
