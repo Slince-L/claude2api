@@ -118,6 +118,7 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 	if session == nil {
 		session = &repository.ConversationSession{Scope: input.Scope, UserID: input.UserID, ClientSessionID: input.ClientID, State: "new"}
 	}
+	session.LastAPIKeyID = input.APIKeyID
 	if (session.State == "active" || session.State == "needs_rebuild") && session.LastFingerprint == fingerprint && len(session.LastResponse) > 0 {
 		var cached sessionReplay
 		if json.Unmarshal(session.LastResponse, &cached) == nil {
@@ -217,7 +218,13 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 			newMessages = incoming
 		}
 		lease := clientFor(account, settings.Proxy)
-		lease.Lock()
+		lockCtx, stopWaiting := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
+		if err := lockSessionAccount(lockCtx, lease); err != nil {
+			stopWaiting()
+			runErr = fmt.Errorf("账号繁忙，请稍后重试: %w", err)
+			break
+		}
+		stopWaiting()
 		client := lease.ClaudeAI
 		client.requestContext = ctx
 		session.AccountID = account.ID
@@ -335,6 +342,21 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		return nil
 	}
 	return res, nil
+}
+
+func lockSessionAccount(ctx context.Context, account *accountClient) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if account.TryLock() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func saveCurrentSession(session *repository.ConversationSession) error {

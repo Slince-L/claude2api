@@ -160,6 +160,15 @@ body {
 .session-time { min-width: 140px; color: var(--muted); font-size: 12px; }
 .session-actions { min-width: 230px; white-space: nowrap; }
 .session-actions .btn-sm { margin-bottom: 4px; }
+.nav-item { white-space: nowrap; }
+/* 窄窗口只滚动导航和表格，避免整页横向溢出、中文逐字挤成竖列。 */
+@media (max-width: 900px) {
+  .sidebar { max-width: 100%; }
+  .nav { max-width: 100%; overflow-x: auto; }
+  .nav-item { flex: 0 0 auto; }
+  .main { width: 100%; }
+  .session-toolbar .search-inp { min-width: 0; width: 100%; }
+}
 .session-detail { margin-top: 24px; padding: 20px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
 .session-detail-head, .session-event-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 .session-detail h3, .session-detail h4 { margin: 0; font-weight: 600; }
@@ -1725,6 +1734,7 @@ code {
     height: auto;
     position: static;
     flex-direction: row;
+	flex-wrap: wrap;
     align-items: center;
     gap: 14px;
     padding: 14px 16px;
@@ -1735,11 +1745,15 @@ code {
     flex-direction: row;
     margin-top: 0;
     flex: 1;
+	flex-basis: 100%;
+	min-width: 0;
+	order: 3;
   }
   .nav-foot {
     margin-top: 0;
     padding-top: 0;
     border-top: none;
+	margin-left: auto;
   }
   .main {
     padding: 22px 16px 48px;

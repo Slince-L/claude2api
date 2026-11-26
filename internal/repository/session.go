@@ -17,6 +17,7 @@ type ConversationSession struct {
 	ID                 uint            `json:"id" gorm:"primaryKey"`
 	Scope              string          `json:"scope" gorm:"uniqueIndex:idx_session_identity;not null"`
 	UserID             string          `json:"user_id" gorm:"uniqueIndex:idx_session_identity;not null"`
+	LastAPIKeyID       string          `json:"last_api_key_id,omitempty"`
 	ClientSessionID    string          `json:"client_session_id" gorm:"uniqueIndex:idx_session_identity;not null"`
 	Generation         int             `json:"generation" gorm:"not null;default:1"`
 	Version            uint64          `json:"version" gorm:"not null;default:1"`

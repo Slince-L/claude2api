@@ -19,6 +19,7 @@ func sessionAdminView(session repository.ConversationSession, emails map[uint]st
 	}
 	return gin.H{
 		"id": session.ID, "scope": session.Scope, "user_id": session.UserID,
+		"last_api_key_id":   session.LastAPIKeyID,
 		"client_session_id": session.ClientSessionID, "generation": session.Generation,
 		"model": session.Model, "account_id": session.AccountID, "account_email": email,
 		"conversation_uuid": session.ConversationUUID, "state": session.State,
