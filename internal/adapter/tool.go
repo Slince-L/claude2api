@@ -190,6 +190,10 @@ func argsJSON(args map[string]any) string {
 // runTaggedStream 消费 Runner 的文本回调，逐分片喂给标签流式解析器，
 // 把中间事件交给 onEvent 处理。返回 completion 结果与错误。
 func runTaggedStream(endpoint, model string, prompt service.Prompt, onEvent func(TaggedStreamEvent)) (string, repository.TextUsage, error) {
+	return runTaggedOutput(endpoint, model, true, prompt, onEvent)
+}
+
+func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prompt, onEvent func(TaggedStreamEvent)) (string, repository.TextUsage, error) {
 	parser := NewTaggedStreamParser()
 	start := time.Now()
 	firstTokenMs := int64(0)
@@ -217,7 +221,13 @@ func runTaggedStream(endpoint, model string, prompt service.Prompt, onEvent func
 			onEvent(ev)
 		}
 	}
-	usage, finishErr := logCompletion(endpoint, model, true, prompt, raw, res, err, start, firstTokenMs)
+	if endpoint == "messages" && err == nil {
+		parsed := parseMessagesToolOutput(raw)
+		if !parsed.IsToolCall() && strings.TrimSpace(parsed.FinalAnswer) == "" {
+			err = fmt.Errorf("模型本轮没有返回正文，请重试")
+		}
+	}
+	usage, finishErr := logCompletion(endpoint, model, streaming, prompt, raw, res, err, start, firstTokenMs)
 	if err == nil {
 		err = finishErr
 	}

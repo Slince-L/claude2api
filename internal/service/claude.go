@@ -442,7 +442,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	idleTimer := time.AfterFunc(90*time.Second, func() { _ = rawBody.Close() })
 	defer idleTimer.Stop()
 	resp.Body = CaptureAccountUsage(&idleResponseBody{ReadCloser: rawBody, timer: idleTimer}, record, inputTokens)
-	parseErr := parseCompletionSSEState(resp.Body, onText, &claudeAI.LastCompletion)
+	parseErr := parseCompletionSSEVisible(resp.Body, onText, &claudeAI.LastCompletion, prompt.HideThinking)
 	// 关闭采集流并等待采集 goroutine 结束：返回后 record 不再被并发写入，
 	// 调用日志可以安全读取 token 数与成功标记。
 	_ = resp.Body.Close()
@@ -468,6 +468,10 @@ func parseCompletionSSE(raw io.Reader, onText func(string)) error {
 }
 
 func parseCompletionSSEState(raw io.Reader, onText func(string), state *CompletionState) error {
+	return parseCompletionSSEVisible(raw, onText, state, false)
+}
+
+func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *CompletionState, hideThinking bool) error {
 	scanner := bufio.NewScanner(raw)
 	scanner.Buffer(make([]byte, 1024*1024), 4*1024*1024)
 
@@ -530,6 +534,10 @@ func parseCompletionSSEState(raw io.Reader, onText func(string), state *Completi
 		case "text_delta":
 			emit(ev.Delta.Text)
 		case "thinking_delta":
+			// 原始思考仍由旁路用量采集器统计；Messages 客户端不应收到其正文。
+			if hideThinking {
+				continue
+			}
 			s := ev.Delta.Thinking
 			if !thinkingShown {
 				s = "<think> " + s

@@ -110,7 +110,12 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		}
 	}
 	parameters, _ := json.Marshal(controls)
-	fingerprint := hashSession(append(append([]byte(model+input.ConfigHash), parameters...), marshalHistory(incoming)...))
+	visibilityVersion := ""
+	if prompt.HideThinking {
+		visibilityVersion = "messages-answer-only-v1"
+	}
+	// 升级展示策略后不重放旧版可见历史，已有会话按客户端实际历史恢复一次。
+	fingerprint := hashSession(append(append([]byte(model+input.ConfigHash+visibilityVersion), parameters...), marshalHistory(incoming)...))
 	session, err := repository.FindSession(input.Scope, input.UserID, input.ClientID)
 	if err != nil {
 		return res, err
@@ -322,7 +327,11 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		session.PendingFingerprint = ""
 		session.LastError = ""
 		session.LastUsedAt = time.Now().UTC()
-		if deliveredOutput != rawOutput.String() {
+		comparableOutput := rawOutput.String()
+		if input.VisibleOutput != nil {
+			comparableOutput = input.VisibleOutput(comparableOutput)
+		}
+		if deliveredOutput != comparableOutput {
 			session.State = "needs_rebuild"
 			session.LastError = "客户端输出被裁剪，下轮按已交付历史恢复"
 		}

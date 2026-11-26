@@ -115,6 +115,12 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 	firstSeen := false
 	var output strings.Builder
 	filter := newOutputFilter(prompt.Stop, prompt.MaxTokens)
+	var request struct {
+		Tools []any `json:"tools"`
+	}
+	_ = json.Unmarshal(prompt.RawRequest, &request)
+	hideThinking := endpoint == "messages" && len(request.Tools) == 0
+	stripper := &thinkingStripper{}
 	write := func(text string) {
 		if text == "" {
 			return
@@ -129,12 +135,24 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 		}
 	}
 	res, err := runner.Complete(model, prompt, func(text string) {
+		if hideThinking {
+			text = stripper.push(text)
+		}
 		write(filter.push(text, false))
 	})
+	if hideThinking {
+		write(filter.push(stripper.finish(), false))
+	}
 	write(filter.push("", true))
 	text := output.String()
 	if res.Replayed {
 		text = res.ReplayOutput
+		if hideThinking {
+			text = stripThinkingTags(text)
+		}
+	}
+	if hideThinking && err == nil && strings.TrimSpace(text) == "" {
+		err = fmt.Errorf("模型本轮没有返回正文，请重试")
 	}
 	usage, finishErr := logCompletion(endpoint, model, stream, prompt, text, res, err, start, firstTokenMs)
 	if err == nil {

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -69,6 +70,7 @@ func AnthropicMessages(c *gin.Context) {
 	prompt.ForceInline = len(tools) > 0
 	prompt.Text += "\n\nContinue the conversation above with only the assistant's next response."
 	prompt.RawRequest = raw
+	prompt.HideThinking = true
 	if err := attachAnthropicSession(c, req, &prompt); err != nil {
 		apiError(c, 400, err.Error())
 		return
@@ -270,21 +272,18 @@ func anthropicStream(c *gin.Context, model string, prompt service.Prompt) {
 
 // anthropicToolNonStream 带 tools 的非流式：解析标签协议后输出 content blocks。
 func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt) {
-	raw, usage, ok := runNonStream(c, "messages", model, prompt)
-	if !ok {
+	// 完整解析工具标签，避免思考文本先耗尽输出预算后留下半截协议。
+	raw, usage, err := runTaggedOutput("messages", model, false, prompt, func(TaggedStreamEvent) {})
+	if err != nil {
+		apiError(c, http.StatusBadGateway, err.Error())
 		return
 	}
 
 	// 容错解析：上游若不遵守标签协议，降级为纯文本最终回答，绝不报错。
-	parsed := ParseTaggedOutputTolerant(raw)
+	parsed := parseMessagesToolOutput(raw)
 
 	content := make([]gin.H, 0, 2)
-	// <think> 是我们注入的伪协议脚手架，真实 Anthropic thinking 块需要 signature，
-	// 直接当 thinking 输出会被 Claude Code 拒绝（Content block is not a text block），
-	// 因此统一渲染为普通 text 块。
-	if parsed.Thinking != "" {
-		content = append(content, gin.H{"type": "text", "text": parsed.Thinking})
-	}
+	// 内部思考不转换为 text，仅展示最终回答或工具调用。
 	stop := "end_turn"
 	if parsed.IsToolCall() {
 		for index, tc := range parsed.ToolCalls {
@@ -299,9 +298,10 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 	} else if text := strings.TrimSpace(parsed.FinalAnswer); text != "" {
 		content = append(content, gin.H{"type": "text", "text": parsed.FinalAnswer})
 	}
-	// 兜底：确保至少有一个有效文本块，避免空 content 被客户端拒绝。
+	// 只出现思考时返回可重试提示，不用隐藏原文补齐空 content。
 	if len(content) == 0 {
-		content = append(content, gin.H{"type": "text", "text": strings.TrimSpace(raw)})
+		apiError(c, http.StatusBadGateway, "模型本轮没有返回正文，请重试")
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -321,12 +321,15 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream := newMessageStream(c, model)
 	stopReason := "end_turn"
 	toolIndex := 0
+	visibleBlock := false
 
 	_, usage, err := runTaggedStream("messages", model, prompt, func(ev TaggedStreamEvent) {
+		if ev.BlockType == BlockThinking {
+			return
+		}
 		switch ev.Type {
 		case EventBlockStart:
-			// thinking 与 text 一律输出为 Anthropic text 块：伪协议的 <think>
-			// 没有 signature，若作为 thinking 块会被 Claude Code 拒绝。
+			visibleBlock = true
 			stream.open(gin.H{"type": "text", "text": ""})
 		case EventBlockDelta:
 			if ev.Text == "" {
@@ -336,6 +339,7 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 		case EventBlockEnd:
 			stream.close()
 		case EventToolCall:
+			visibleBlock = true
 			stopReason = "tool_use"
 			stream.open(gin.H{
 				"type": "tool_use", "id": sessionToolID(prompt, toolIndex), "name": ev.Name, "input": gin.H{},
@@ -345,6 +349,9 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 			stream.close()
 		}
 	})
+	if err == nil && !visibleBlock {
+		err = fmt.Errorf("模型本轮没有返回正文，请重试")
+	}
 	if err != nil {
 		// 始终新开一个 text 块承载错误信息，避免写入已关闭/非文本块。
 		stream.open(gin.H{"type": "text", "text": ""})

@@ -76,6 +76,9 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 	}{cleanSystem, cleanTools})
 	sum := sha256.Sum256(configBytes)
 	prompt.Session = &service.SessionInput{Scope: credential.GatewayNamespace, UserID: userID, ClientID: clientID, APIKeyID: c.GetHeader("X-Ikun-Api-Key-Id"), Messages: envelope["messages"], ConfigHash: hex.EncodeToString(sum[:])}
+	if len(cleanTools) == 0 {
+		prompt.Session.VisibleOutput = stripThinkingTags
+	}
 	prompt.Session.Render = func(raw json.RawMessage) (string, error) {
 		var messages []anthropicMessage
 		if err := json.Unmarshal(raw, &messages); err != nil {
@@ -105,10 +108,7 @@ func deliveredAssistant(prompt service.Prompt, output string) json.RawMessage {
 	_ = json.Unmarshal(prompt.RawRequest, &request)
 	blocks := []map[string]any{}
 	if len(request.Tools) > 0 {
-		parsed := ParseTaggedOutputTolerant(output)
-		if parsed.Thinking != "" {
-			blocks = append(blocks, map[string]any{"type": "text", "text": parsed.Thinking})
-		}
+		parsed := parseMessagesToolOutput(output)
 		if parsed.IsToolCall() {
 			for index, call := range parsed.ToolCalls {
 				blocks = append(blocks, map[string]any{"type": "tool_use", "id": sessionToolID(prompt, index), "name": call.Name, "input": call.Arguments})
@@ -118,10 +118,23 @@ func deliveredAssistant(prompt service.Prompt, output string) json.RawMessage {
 		}
 	}
 	if len(blocks) == 0 {
+		if prompt.HideThinking {
+			output = stripThinkingTags(output)
+		}
 		blocks = append(blocks, map[string]any{"type": "text", "text": output})
 	}
 	raw, _ := json.Marshal(map[string]any{"role": "assistant", "content": blocks})
 	return raw
+}
+
+// 标签协议降级时也过滤思考，不能把整段内部输出当作最终回答。
+func parseMessagesToolOutput(raw string) TaggedOutput {
+	parsed, err := ParseTaggedOutput(raw)
+	if err == nil {
+		parsed.Thinking = ""
+		return parsed
+	}
+	return ParseTaggedOutputTolerant(stripThinkingTags(raw))
 }
 
 func sessionToolID(prompt service.Prompt, index int) string {
