@@ -389,7 +389,12 @@ func markSessionAccountFailure(account *repository.Account, status int, err erro
 		}
 		until := time.Now().UTC().Add(30 * time.Second)
 		if status == 429 {
-			until = time.Now().UTC().Add(time.Minute)
+			duration := time.Minute
+			var upstream *CompletionError
+			if errors.As(err, &upstream) && upstream.RetryAfterSeconds > 0 {
+				duration = time.Duration(upstream.RetryAfterSeconds) * time.Second
+			}
+			until = time.Now().UTC().Add(duration)
 		}
 		a.CooldownUntil = &until
 	})

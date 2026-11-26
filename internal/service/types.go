@@ -114,8 +114,9 @@ type CompletionState struct {
 }
 
 type CompletionError struct {
-	StatusCode int
-	Err        error
+	StatusCode        int
+	Err               error
+	RetryAfterSeconds int
 }
 
 func (e *CompletionError) Error() string { return e.Err.Error() }

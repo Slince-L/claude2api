@@ -419,7 +419,13 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 
 	if resp.StatusCode == fhttp.StatusTooManyRequests {
 		body, _ := io.ReadAll(resp.Body)
-		return 429, nil, fmt.Errorf("rate limit exceeded: %s", string(body))
+		retryAfter, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+		if retryAfter <= 0 {
+			if until, err := time.Parse(time.RFC1123, resp.Header.Get("Retry-After")); err == nil {
+				retryAfter = int(time.Until(until).Seconds())
+			}
+		}
+		return 429, nil, &CompletionError{StatusCode: 429, RetryAfterSeconds: retryAfter, Err: fmt.Errorf("网页账号暂时限流，请稍后重试: %s", string(body))}
 	}
 	if resp.StatusCode != fhttp.StatusOK {
 		body, readErr := io.ReadAll(resp.Body)
@@ -432,12 +438,28 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		}
 		return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d: %s", resp.StatusCode, bodyText)
 	}
-	resp.Body = CaptureAccountUsage(resp.Body, record, inputTokens)
+	rawBody := resp.Body
+	idleTimer := time.AfterFunc(90*time.Second, func() { _ = rawBody.Close() })
+	defer idleTimer.Stop()
+	resp.Body = CaptureAccountUsage(&idleResponseBody{ReadCloser: rawBody, timer: idleTimer}, record, inputTokens)
 	parseErr := parseCompletionSSEState(resp.Body, onText, &claudeAI.LastCompletion)
 	// 关闭采集流并等待采集 goroutine 结束：返回后 record 不再被并发写入，
 	// 调用日志可以安全读取 token 数与成功标记。
 	_ = resp.Body.Close()
 	return 200, record, parseErr
+}
+
+type idleResponseBody struct {
+	io.ReadCloser
+	timer *time.Timer
+}
+
+func (body *idleResponseBody) Read(buffer []byte) (int, error) {
+	count, err := body.ReadCloser.Read(buffer)
+	if count > 0 {
+		body.timer.Reset(90 * time.Second)
+	}
+	return count, err
 }
 
 // parseCompletionSSE 解析 completion 流。
