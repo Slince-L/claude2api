@@ -16,6 +16,7 @@ func main() {
 		return
 	}
 	defer repository.CloseDB()
+	service.StartSessionMaintenance()
 	service.StartAccountStatusMonitor()
 	router.RunServer()
 }

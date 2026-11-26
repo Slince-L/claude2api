@@ -133,7 +133,13 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 	})
 	write(filter.push("", true))
 	text := output.String()
-	usage := logCompletion(endpoint, model, stream, prompt, text, res, err, start, firstTokenMs)
+	if res.Replayed {
+		text = res.ReplayOutput
+	}
+	usage, finishErr := logCompletion(endpoint, model, stream, prompt, text, res, err, start, firstTokenMs)
+	if err == nil {
+		err = finishErr
+	}
 	return text, usage, err
 }
 
@@ -150,12 +156,26 @@ func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt)
 	return text, usage, err == nil
 }
 
-func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, output string, res service.CompletionResult, err error, start time.Time, firstTokenMs int64) repository.TextUsage {
+func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, output string, res service.CompletionResult, err error, start time.Time, firstTokenMs int64) (repository.TextUsage, error) {
+	var finishErr error
+	if res.Finish != nil {
+		finishErr = res.Finish(deliveredAssistant(prompt, output), output, err)
+		if finishErr != nil {
+			slog.Error("[会话] 保存本轮结果失败", "err", finishErr)
+			if err == nil {
+				err = fmt.Errorf("本轮会话保存未完成，请重试恢复: %w", finishErr)
+			}
+		}
+	}
+	if res.Replayed && res.Usage != nil {
+		return res.Usage.TextUsage, finishErr
+	}
 	durationMs := time.Since(start).Milliseconds()
 	record := repository.UsageRecord{Account: res.Account, Model: model}
 	if res.Usage != nil {
 		record = *res.Usage
 	}
+	record.MeteringStrategy = utils.TokenMeteringStrategy
 	record.CreatedAt, record.Endpoint = start.UTC(), endpoint
 	record.Success = err == nil && res.Usage != nil && res.Usage.Success
 	record.DurationMs, record.FirstTokenMs = durationMs, firstTokenMs
@@ -164,7 +184,8 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 	}
 	outputTokens := record.OutputTokens + record.ThinkingTokens
 	log := repository.APILog{
-		Endpoint: endpoint, Model: model, Account: res.Account, Stream: stream,
+		MeteringStrategy: utils.TokenMeteringStrategy,
+		Endpoint:         endpoint, Model: model, Account: res.Account, Stream: stream,
 		Success: record.Success, StatusCode: res.StatusCode,
 		InputTokens: record.InputTokens, OutputTokens: record.OutputTokens, ThinkingTokens: &record.ThinkingTokens,
 		DurationMs: durationMs, FirstTokenMs: firstTokenMs,
@@ -183,7 +204,7 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 		log.Error = utils.RedactMedia(err.Error()).(string)
 	}
 	repository.InsertAPILog(log)
-	return record.TextUsage
+	return record.TextUsage, finishErr
 }
 
 // tokenCheckStepMax 是输出预算检查粒度的上限：按 max_tokens 自适应，

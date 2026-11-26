@@ -1,0 +1,133 @@
+package adapter
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"claude2api/internal/repository"
+	"claude2api/internal/service"
+	"github.com/gin-gonic/gin"
+)
+
+// 仅专用网关 Key 可以声明用户身份，普通调用缺少标识时仍按独立请求处理。
+func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *service.Prompt) error {
+	prompt.Context = c.Request.Context()
+	var key string
+	if auth := strings.TrimSpace(c.GetHeader("Authorization")); auth != "" {
+		key = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	} else {
+		key = c.GetHeader("x-api-key")
+	}
+	credential := repository.APIKeyByValue(key)
+	if credential == nil || !credential.TrustedIdentity || credential.GatewayNamespace == "" {
+		return nil
+	}
+	userID := strings.TrimSpace(c.GetHeader("X-Ikun-User-Id"))
+	clientID := strings.TrimSpace(c.GetHeader("X-Claude-Code-Session-Id"))
+	var envelope map[string]json.RawMessage
+	_ = json.Unmarshal(prompt.RawRequest, &envelope)
+	var metadata struct {
+		UserID string `json:"user_id"`
+	}
+	_ = json.Unmarshal(envelope["metadata"], &metadata)
+	metadataID := ""
+	if strings.HasPrefix(strings.TrimSpace(metadata.UserID), "{") {
+		var identity struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal([]byte(metadata.UserID), &identity)
+		metadataID = identity.SessionID
+	} else if pos := strings.LastIndex(metadata.UserID, "_session_"); pos >= 0 {
+		metadataID = metadata.UserID[pos+9:]
+	}
+	if clientID != "" && metadataID != "" && clientID != metadataID {
+		return fmt.Errorf("两处会话标识不一致，请检查客户端 session 配置")
+	}
+	if clientID == "" {
+		clientID = metadataID
+	}
+	if userID == "" || clientID == "" {
+		return nil
+	}
+	for _, id := range []string{userID, clientID} {
+		if len(id) > 255 || strings.ContainsAny(id, "\r\n\t\x00") {
+			return fmt.Errorf("用户或会话标识格式需要检查")
+		}
+	}
+	cleanSystem, _ := flattenContent(req.System)
+	var kept []string
+	for _, line := range strings.Split(cleanSystem, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "x-anthropic-billing-header:") {
+			kept = append(kept, line)
+		}
+	}
+	cleanSystem = sanitizeSystemPrompt(strings.Join(kept, "\n"))
+	var cleanTools []map[string]any
+	_ = json.Unmarshal(req.Tools, &cleanTools)
+	for _, tool := range cleanTools {
+		delete(tool, "cache_control")
+	}
+	configBytes, _ := json.Marshal(struct {
+		System string
+		Tools  []map[string]any
+	}{cleanSystem, cleanTools})
+	sum := sha256.Sum256(configBytes)
+	prompt.Session = &service.SessionInput{Scope: credential.GatewayNamespace, UserID: userID, ClientID: clientID, APIKeyID: c.GetHeader("X-Ikun-Api-Key-Id"), Messages: envelope["messages"], ConfigHash: hex.EncodeToString(sum[:])}
+	prompt.Session.Render = func(raw json.RawMessage) (string, error) {
+		var messages []anthropicMessage
+		if err := json.Unmarshal(raw, &messages); err != nil {
+			return "", err
+		}
+		msgs, _ := normalizeAnthropicMessages(messages)
+		if cleanSystem != "" {
+			msgs = append([]Message{{Role: "system", Content: cleanSystem}}, msgs...)
+		}
+		tools := parseTools(req.Tools)
+		if len(tools) > 0 {
+			return buildToolPrompt(msgs, tools, true).Text + toolChoiceInstruction(req.ToolChoice) + "\nContinue with only the next assistant response.", nil
+		}
+		var parts []string
+		for _, msg := range msgs {
+			parts = append(parts, msg.Role+":\n"+msg.Content)
+		}
+		return strings.Join(parts, "\n\n") + "\n\nRespond to the latest user request. Return only the next assistant response.", nil
+	}
+	return nil
+}
+
+func deliveredAssistant(prompt service.Prompt, output string) json.RawMessage {
+	var request struct {
+		Tools []any `json:"tools"`
+	}
+	_ = json.Unmarshal(prompt.RawRequest, &request)
+	blocks := []map[string]any{}
+	if len(request.Tools) > 0 {
+		parsed := ParseTaggedOutputTolerant(output)
+		if parsed.Thinking != "" {
+			blocks = append(blocks, map[string]any{"type": "text", "text": parsed.Thinking})
+		}
+		if parsed.IsToolCall() {
+			for index, call := range parsed.ToolCalls {
+				blocks = append(blocks, map[string]any{"type": "tool_use", "id": sessionToolID(prompt, index), "name": call.Name, "input": call.Arguments})
+			}
+		} else if parsed.FinalAnswer != "" {
+			blocks = append(blocks, map[string]any{"type": "text", "text": parsed.FinalAnswer})
+		}
+	}
+	if len(blocks) == 0 {
+		blocks = append(blocks, map[string]any{"type": "text", "text": output})
+	}
+	raw, _ := json.Marshal(map[string]any{"role": "assistant", "content": blocks})
+	return raw
+}
+
+func sessionToolID(prompt service.Prompt, index int) string {
+	if prompt.Session == nil {
+		return newAnthropicToolID()
+	}
+	sum := sha256.Sum256(append(prompt.RawRequest, []byte(fmt.Sprintf("%s:%s:%s:%d", prompt.Session.Scope, prompt.Session.UserID, prompt.Session.ClientID, index))...))
+	return "toolu_" + hex.EncodeToString(sum[:16])
+}

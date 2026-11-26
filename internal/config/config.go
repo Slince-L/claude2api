@@ -43,6 +43,12 @@ type Settings struct {
 	MaxChatHistoryLength       int    `json:"max_chat_history_length" yaml:"max_history_length"`
 	RemoveInvalidAccount       bool   `json:"remove_invalid_account" yaml:"remove_invalid_account"`
 	DetailedAPILog             bool   `json:"detailed_api_log" yaml:"detailed_api_log"`
+	SessionEnabled             bool   `json:"session_enabled" yaml:"session_enabled"`
+	SessionRetentionHours      int    `json:"session_retention_hours" yaml:"session_retention_hours"`
+	SessionQueueTimeout        int    `json:"session_queue_timeout_seconds" yaml:"session_queue_timeout_seconds"`
+	SessionQueueLimit          int    `json:"session_queue_limit" yaml:"session_queue_limit"`
+	RequestTimeout             int    `json:"request_timeout_seconds" yaml:"request_timeout_seconds"`
+	StorageLimitMB             int    `json:"session_storage_limit_mb" yaml:"session_storage_limit_mb"`
 }
 
 var (
@@ -108,6 +114,25 @@ func normalize(s *Settings) {
 	}
 	if s.SessionDays > MaxSessionDays {
 		s.SessionDays = MaxSessionDays
+	}
+	// 兼容旧配置：新会话能力默认关闭，其余配置缺失时使用小服务器起步值。
+	if s.SessionRetentionHours <= 0 {
+		s.SessionRetentionHours = 168
+	}
+	if s.SessionQueueTimeout <= 0 {
+		s.SessionQueueTimeout = 30
+	}
+	if s.SessionQueueLimit <= 0 {
+		s.SessionQueueLimit = 8
+	}
+	if s.SessionQueueLimit > 128 {
+		s.SessionQueueLimit = 128
+	}
+	if s.RequestTimeout <= 0 {
+		s.RequestTimeout = 300
+	}
+	if s.StorageLimitMB <= 0 {
+		s.StorageLimitMB = 512
 	}
 }
 
@@ -195,6 +220,18 @@ func Update(patch map[string]any) Settings {
 			current.RemoveInvalidAccount = mustBool(v)
 		case "detailed_api_log":
 			current.DetailedAPILog = mustBool(v)
+		case "session_enabled":
+			current.SessionEnabled = mustBool(v)
+		case "session_retention_hours":
+			current.SessionRetentionHours = mustAtoi(v)
+		case "session_queue_timeout_seconds":
+			current.SessionQueueTimeout = mustAtoi(v)
+		case "session_queue_limit":
+			current.SessionQueueLimit = mustAtoi(v)
+		case "request_timeout_seconds":
+			current.RequestTimeout = mustAtoi(v)
+		case "session_storage_limit_mb":
+			current.StorageLimitMB = mustAtoi(v)
 		}
 	}
 	normalize(&current)

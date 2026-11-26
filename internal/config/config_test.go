@@ -75,3 +75,15 @@ func TestSessionDaysClamp(t *testing.T) {
 		t.Fatalf("合法值应保留，得到 %d", got.SessionDays)
 	}
 }
+
+func TestPersistentSessionSettings(t *testing.T) {
+	resetForTest(t)
+	defaults := Update(map[string]any{})
+	if defaults.SessionEnabled || defaults.SessionRetentionHours != 168 || defaults.SessionQueueTimeout != 30 || defaults.RequestTimeout != 300 || defaults.StorageLimitMB != 512 || defaults.SessionQueueLimit != 8 {
+		t.Fatalf("旧配置兼容默认值不正确：%+v", defaults)
+	}
+	updated := Update(map[string]any{"session_enabled": true, "session_retention_hours": 24, "session_queue_timeout_seconds": 10, "request_timeout_seconds": 120, "session_storage_limit_mb": 128, "session_queue_limit": 4})
+	if !updated.SessionEnabled || updated.SessionRetentionHours != 24 || updated.SessionQueueTimeout != 10 || updated.RequestTimeout != 120 || updated.StorageLimitMB != 128 || updated.SessionQueueLimit != 4 {
+		t.Fatalf("会话配置更新未生效：%+v", updated)
+	}
+}

@@ -30,6 +30,7 @@ func NewMainEngine() *gin.Engine {
 	admin.GET("/accounts", handler.AdminAccounts)
 	admin.POST("/accounts/import", handler.AdminImportAccounts)
 	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
+	admin.POST("/accounts/state", handler.AdminAccountState)
 	admin.GET("/config", handler.AdminGetConfig)
 	admin.POST("/config", handler.AdminUpdateConfig)
 	admin.POST("/delete", handler.AdminDeleteAccount)
@@ -38,6 +39,12 @@ func NewMainEngine() *gin.Engine {
 	admin.GET("/keys", handler.AdminListKeys)
 	admin.POST("/keys", handler.AdminCreateKey)
 	admin.POST("/keys/delete", handler.AdminDeleteKey)
+	admin.POST("/keys/:id/gateway", handler.AdminKeyGateway)
+
+	admin.GET("/sessions", handler.AdminSessions)
+	admin.GET("/sessions/:id", handler.AdminSessionDetail)
+	admin.POST("/sessions/:id/reset", handler.AdminSessionReset)
+	admin.POST("/sessions/:id/close", handler.AdminSessionClose)
 
 	admin.GET("/logs", handler.AdminListLogs)
 	admin.GET("/usage", handler.AdminUsage)

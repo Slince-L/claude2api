@@ -97,6 +97,12 @@ const CONFIG_FIELDS = [
   "detailed_api_log",
   "status_check_interval_seconds",
   "remove_invalid_account",
+  "session_enabled",
+  "session_retention_hours",
+  "session_queue_timeout_seconds",
+  "session_queue_limit",
+  "request_timeout_seconds",
+  "session_storage_limit_mb",
 ];
 
 const CONFIG_DEFAULTS = {
@@ -107,6 +113,12 @@ const CONFIG_DEFAULTS = {
   detailed_api_log: false,
   status_check_interval_seconds: 21600,
   remove_invalid_account: false,
+  session_enabled: false,
+  session_retention_hours: 168,
+  session_queue_timeout_seconds: 30,
+  session_queue_limit: 8,
+  request_timeout_seconds: 300,
+  session_storage_limit_mb: 512,
 };
 
 async function api(path, method = "GET", body = null, stream = false) {
@@ -187,6 +199,9 @@ function confirmDialog(body, { title = "确认操作", okText = "确认删除" }
 }
 
 function statusOf(a) {
+  if (a.disabled) return "paused";
+  if (a.status === "expired") return "expired";
+  if (a.cooldown_until && new Date(a.cooldown_until).getTime() > Date.now()) return "cooldown";
   return a.status || "unknown";
 }
 
@@ -197,6 +212,8 @@ function statusCounts() {
     expired: 0,
     error: 0,
     unknown: 0,
+    paused: 0,
+    cooldown: 0,
   };
   for (const a of ACCOUNTS) {
     const st = statusOf(a);
@@ -212,9 +229,10 @@ function renderStats() {
     `<span>账号 <b>${c.all}</b></span>` +
     `<span>正常 <b>${c.active}</b></span>` +
     `<span>失效 <b>${c.expired}</b></span>` +
-    `<span>错误 <b>${c.error}</b></span>`;
+    `<span>暂停 <b>${c.paused}</b></span>` +
+    `<span>冷却 <b>${c.cooldown}</b></span>`;
 
-  for (const k of ["all", "active", "expired", "error", "unknown"]) {
+  for (const k of ["all", "active", "expired", "error", "unknown", "paused", "cooldown"]) {
     const el = $("#cnt-" + k);
     if (el) el.textContent = c[k];
   }
@@ -228,6 +246,8 @@ function statusBadge(status) {
       expired: "已失效",
       error: "错误",
       unknown: "未查询",
+      paused: "已暂停",
+      cooldown: "冷却中",
     }[status] || status;
   return `<span class="badge ${status}">${esc(label)}</span>`;
 }
@@ -290,7 +310,7 @@ function renderTable() {
     .map((a, i) => `<tr data-email="${esc(a.email)}">
       <td>${start + i + 1}</td>
       <td class="mono">${esc(a.email)}</td>
-      <td>${statusBadge(a.status)}</td>
+      <td class="account-state-cell">${statusBadge(statusOf(a))}${statusOf(a) === "cooldown" ? `<small>至 ${esc(fmtTime(a.cooldown_until))}</small>` : ""}${a.last_error ? `<small class="account-state-reason" title="${esc(a.last_error)}">${esc(a.last_error)}</small>` : ""}</td>
       <td><span class="account-plan" title="${esc(a.subscription_plan)}">${esc(accountPlanText(a.subscription_plan))}</span></td>
       <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "5h")}</td>
       <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "7d")}</td>
@@ -300,6 +320,7 @@ function renderTable() {
       <td>
         <button class="btn-sm act-refresh">刷新</button>
         <button class="btn-sm act-detail">详情</button>
+        <button class="btn-sm act-state">${a.disabled ? "恢复" : "暂停"}</button>
         <button class="btn-sm btn-danger act-del">删除</button>
       </td>
     </tr>`)
@@ -451,6 +472,26 @@ async function refreshAccount(email, button) {
   }
 }
 
+async function setAccountDisabled(email, button) {
+  const account = ACCOUNTS.find((a) => a.email === email);
+  if (!account) return;
+  const disabled = !account.disabled;
+  const ok = await confirmDialog(disabled ? `暂停 ${email} 后，不再分配新请求；已有会话将在下次请求时按可用账号恢复。` : `恢复 ${email} 的请求分配？登录失效的账号仍需先刷新或重新导入。`, {
+    title: disabled ? "暂停账号" : "恢复账号", okText: disabled ? "确认暂停" : "确认恢复",
+  });
+  if (!ok) return;
+  button.disabled = true;
+  try {
+    await api("/api/accounts/state", "POST", { email, disabled });
+    await loadAccounts();
+    showMsg(disabled ? "账号已暂停" : "账号已恢复分配", "ok");
+  } catch (error) {
+    showMsg("暂时无法更新账号：" + error.message, "err");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function refreshAllAccounts() {
   const btn = $("#btn-refresh-all"), count = ACCOUNTS.length;
   if (!count) return showMsg("当前没有可刷新的账号", "ok");
@@ -520,10 +561,14 @@ async function openDetail(email) {
     ["邮箱", a.email],
     [
       "状态",
-      { active: "正常", expired: "已失效", error: "错误", unknown: "未查询" }[
-        a.status || "unknown"
+      { active: "正常", expired: "已失效", error: "待处理", unknown: "未查询", paused: "已暂停", cooldown: "冷却中" }[
+        statusOf(a)
       ] || a.status,
     ],
+    ["是否暂停", a.disabled ? "是" : "否"],
+    ["冷却截止", a.cooldown_until ? fmtTime(a.cooldown_until) : "—"],
+    ["最近问题", a.last_error || "—"],
+    ["连续失败", a.failures || 0],
     ["组织 UUID", a.org_uuid || "—"],
     ["套餐", accountPlanText(a.subscription_plan)],
     ["套餐可用模型", a.models?.length ? a.models.map((model) => model.id).join("、") : "请刷新账号"],
@@ -796,15 +841,18 @@ function switchPage(name) {
   if (name === "system") loadConfig();
   if (name === "keys") loadKeys();
   if (name === "logs") loadLogs();
+  if (name === "sessions") sessions.load();
 }
 
+let API_KEYS = [];
 async function loadKeys() {
   const body = $("#keys-body");
   try {
     const data = await api("/api/keys");
     const keys = data.keys || [];
+    API_KEYS = keys;
     if (!keys.length) {
-      body.innerHTML = `<tr><td colspan="5" class="empty">暂无密钥，未创建时号池不校验</td></tr>`;
+      body.innerHTML = `<tr><td colspan="6" class="empty">暂无密钥，请先创建访问密钥</td></tr>`;
       return;
     }
     body.innerHTML = keys
@@ -815,13 +863,45 @@ async function loadKeys() {
         <td>${esc(k.name || "—")}</td>
         <td><div class="key-cell"><span class="k">${esc(k.key)}</span>
           <button class="btn-sm act-copy">复制</button></div></td>
+        <td>${k.trusted_identity ? `<span class="badge active">可信网关</span><small class="key-namespace mono">${esc(k.gateway_namespace)}</small>` : '<span class="cfg-hint">独立访问</span>'}</td>
         <td class="mono">${esc(fmtTime(k.created_at) || "—")}</td>
-        <td><button class="btn-sm btn-danger act-key-del">删除</button></td>
+        <td><button class="btn-sm act-key-gateway">会话身份</button> <button class="btn-sm btn-danger act-key-del">删除</button></td>
       </tr>`,
       )
       .join("");
   } catch (e) {
-    body.innerHTML = `<tr><td colspan="5" class="empty">加载失败：${esc(e.message)}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="6" class="empty">暂时无法读取密钥：${esc(e.message)}</td></tr>`;
+  }
+}
+
+function openKeyGateway(id) {
+  const key = API_KEYS.find((item) => String(item.id) === String(id));
+  if (!key) return;
+  $("#detail-title").textContent = "配置会话身份";
+  $("#detail-body").innerHTML = `<div class="gateway-key-form">
+    <p class="block-desc">仅对接可信网关的专用密钥启用。网关必须覆盖用户标识头；普通客户端密钥请保持关闭。</p>
+    <label class="inline"><input id="gateway-trusted" type="checkbox" ${key.trusted_identity ? "checked" : ""} /> 接受可信用户身份</label>
+    <label class="field">网关标识<input id="gateway-namespace" class="inp" maxlength="128" value="${esc(key.gateway_namespace || "")}" placeholder="例如 ikun2api" /></label>
+    <p class="cfg-hint">同一网关轮换接入密钥时沿用该标识，已有用户会话才能继续。</p>
+    <div class="modal-actions"><button class="btn btn-primary" id="btn-key-gateway-save" data-id="${key.id}">保存设置</button></div>
+  </div>`;
+  $("#detail-mask").classList.remove("hidden");
+}
+
+async function saveKeyGateway(button) {
+  const namespace = $("#gateway-namespace").value.trim();
+  const trusted = $("#gateway-trusted").checked;
+  if (trusted && !namespace) return showMsg("请填写网关标识，例如 ikun2api", "err");
+  button.disabled = true;
+  try {
+    await api(`/api/keys/${button.dataset.id}/gateway`, "POST", { gateway_namespace: namespace, trusted_identity: trusted });
+    closeDetail();
+    await loadKeys();
+    showMsg("会话身份设置已保存", "ok");
+  } catch (error) {
+    showMsg("暂时无法保存：" + error.message, "err");
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -1178,6 +1258,7 @@ $("#keys-body").addEventListener("click", (e) => {
   const tr = e.target.closest("tr[data-id]");
   if (!tr) return;
   if (e.target.classList.contains("act-key-del")) deleteKey(tr.dataset.id);
+  else if (e.target.classList.contains("act-key-gateway")) openKeyGateway(tr.dataset.id);
   else if (e.target.classList.contains("act-copy")) {
     const key = tr.querySelector(".k")?.textContent || "";
     navigator.clipboard?.writeText(key).then(
@@ -1188,6 +1269,10 @@ $("#keys-body").addEventListener("click", (e) => {
 });
 
 $("#detail-close").addEventListener("click", closeDetail);
+$("#detail-body").addEventListener("click", (e) => {
+  const button = e.target.closest("#btn-key-gateway-save");
+  if (button) saveKeyGateway(button);
+});
 $("#detail-mask").addEventListener("click", (e) => {
   if (e.target === $("#detail-mask")) closeDetail();
 });
@@ -1241,10 +1326,12 @@ $("#acc-body").addEventListener("click", (e) => {
     refreshAccount(email, e.target);
   else if (e.target.classList.contains("act-detail")) openDetail(email);
   else if (e.target.classList.contains("act-del")) deleteOne(email);
+  else if (e.target.classList.contains("act-state")) setAccountDisabled(email, e.target);
 });
 
 const overview = initOverview($("#page-overview"), api, showMsg);
 const pool = initPool($("#page-pool"));
+const sessions = initSessionAdmin($("#page-sessions"), api, showMsg, confirmDialog);
 if (currentRole !== "admin") {
   adminRoot
     .querySelectorAll('.nav-item:not([data-page="pool"])')

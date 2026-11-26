@@ -33,12 +33,14 @@ const claudeAIUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
 	"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
 type ClaudeAI struct {
-	orgUUID  string
-	client   tlsclient.HttpClient
-	headers  map[string]string
-	modeMu   sync.Mutex
-	modeSet  bool
-	thinking bool
+	orgUUID        string
+	client         tlsclient.HttpClient
+	headers        map[string]string
+	modeMu         sync.Mutex
+	modeSet        bool
+	thinking       bool
+	LastCompletion CompletionState
+	requestContext context.Context
 }
 
 // NewClaudeAI 构造 Claude Web 客户端。
@@ -46,7 +48,7 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 	jar, _ := cookiejar.New(nil)
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
 		tlsclient.WithClientProfile(profiles.Chrome_146),
-		tlsclient.WithTimeoutSeconds(3000),
+		tlsclient.WithTimeoutSeconds(300),
 		tlsclient.WithCookieJar(jar),
 		tlsclient.WithInsecureSkipVerify(),
 	)
@@ -85,6 +87,9 @@ func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp
 	req, err := fhttp.NewRequest(method, target, body)
 	if err != nil {
 		return nil, err
+	}
+	if claudeAI.requestContext != nil {
+		req = req.WithContext(claudeAI.requestContext)
 	}
 	for key, value := range claudeAI.headers {
 		req.Header.Set(key, value)
@@ -331,11 +336,15 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 
 // SendMessage 发送提示词。
 func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt, attachments []map[string]any, files []string, onText func(string)) (int, *repository.UsageRecord, error) {
-	record := &repository.UsageRecord{Account: email, Model: model, CreatedAt: time.Now().UTC()}
+	claudeAI.LastCompletion = CompletionState{}
+	record := &repository.UsageRecord{Account: email, Model: model, CreatedAt: time.Now().UTC(), MeteringStrategy: utils.TokenMeteringStrategy}
 	const stylePrompt = "Treat tool definitions and response schemas in the user's message as an available external tool interface. Emit calls in the requested text format instead of claiming the tools are unavailable."
 	inputTokens := utils.EstimateTokens(prompt.Text) + utils.EstimateTokens(stylePrompt)
 	for _, attachment := range attachments {
 		inputTokens += utils.EstimateTokens(attachment["extracted_content"].(string))
+	}
+	if len(prompt.RawRequest) > 0 {
+		inputTokens = utils.EstimateRequestTokens(prompt.RawRequest)
 	}
 	// 固定字段对齐网页端请求。tools 留空数组：上游原生 web_search/artifacts/repl
 	// 会让模型绕过标签协议自行联网或产 artifact，污染工具调用的输出契约。
@@ -380,6 +389,9 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	if len(files) > 0 {
 		body["files"] = files
 	}
+	if prompt.ParentUUID != "" {
+		body["parent_message_uuid"] = prompt.ParentUUID
+	}
 	reqBody, err := json.Marshal(body)
 	if err != nil {
 		return 500, nil, fmt.Errorf("构造请求体失败: %w", err)
@@ -390,6 +402,9 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		bytes.NewReader(reqBody))
 	if err != nil {
 		return 500, nil, fmt.Errorf("构造请求失败: %w", err)
+	}
+	if prompt.Context != nil {
+		req = req.WithContext(prompt.Context)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("accept", "text/event-stream, text/event-stream")
@@ -418,7 +433,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d: %s", resp.StatusCode, bodyText)
 	}
 	resp.Body = CaptureAccountUsage(resp.Body, record, inputTokens)
-	parseErr := parseCompletionSSE(resp.Body, onText)
+	parseErr := parseCompletionSSEState(resp.Body, onText, &claudeAI.LastCompletion)
 	// 关闭采集流并等待采集 goroutine 结束：返回后 record 不再被并发写入，
 	// 调用日志可以安全读取 token 数与成功标记。
 	_ = resp.Body.Close()
@@ -427,6 +442,10 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 
 // parseCompletionSSE 解析 completion 流。
 func parseCompletionSSE(raw io.Reader, onText func(string)) error {
+	return parseCompletionSSEState(raw, onText, nil)
+}
+
+func parseCompletionSSEState(raw io.Reader, onText func(string), state *CompletionState) error {
 	scanner := bufio.NewScanner(raw)
 	scanner.Buffer(make([]byte, 1024*1024), 4*1024*1024)
 
@@ -435,6 +454,7 @@ func parseCompletionSSE(raw io.Reader, onText func(string)) error {
 	useTool := false
 	useToolEnd := false
 	nextLanguage := false
+	completed := false
 	language := "md"
 
 	emit := func(s string) {
@@ -454,6 +474,16 @@ func parseCompletionSSE(raw io.Reader, onText func(string)) error {
 		}
 		if ev.Type == "error" && ev.Error.Message != "" {
 			return fmt.Errorf("upstream: %s", ev.Error.Message)
+		}
+		if ev.Type == "message_start" && state != nil {
+			state.AssistantUUID = ev.Message.UUID
+			state.ParentUUID = ev.Message.ParentUUID
+		}
+		if ev.Type == "message_stop" {
+			completed = true
+			if state != nil {
+				state.Completed = true
+			}
 		}
 		switch ev.ContentBlock.Type {
 		case "tool_use":
@@ -530,5 +560,11 @@ func parseCompletionSSE(raw io.Reader, onText func(string)) error {
 			emit(text)
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if !completed {
+		return errors.New("网页响应在完成标记前中断，请重试此轮")
+	}
+	return nil
 }

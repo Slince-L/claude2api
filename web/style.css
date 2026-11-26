@@ -139,6 +139,45 @@ body {
   color: var(--muted);
   font-size: 13px;
 }
+
+/* 会话与账号运维沿用原有低密度表格，长标识可在详情中完整查看。 */
+.account-state-cell { max-width: 210px; }
+.account-state-cell small, .key-namespace, .session-muted { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; }
+.account-state-reason { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge.paused, .badge.session-closed, .badge.session-expired { color: var(--muted); background: #edece8; }
+.badge.cooldown, .badge.session-needs_rebuild, .badge.session-uncertain, .badge.session-migrating, .badge.session-recovering { color: #8c651d; background: #f8efdb; }
+.badge.session-active { color: var(--ok); background: #eaf3eb; }
+.badge.session-pending { color: #805c3c; background: #f2e9de; }
+.badge.session-error { color: var(--err); background: #f9ece9; }
+.session-toolbar { flex-wrap: wrap; }
+.session-toolbar .search-inp { min-width: 220px; max-width: 360px; flex: 1; }
+.session-toolbar .ts-wrapper { min-width: 132px; }
+.session-mode-status { margin: 0 0 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; color: var(--muted); background: #fff; font-size: 12px; }
+.session-table { min-width: 960px; }
+.session-table td { vertical-align: top; }
+.session-value { display: block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.session-identifier { display: block; max-width: 185px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-time { min-width: 140px; color: var(--muted); font-size: 12px; }
+.session-actions { min-width: 230px; white-space: nowrap; }
+.session-actions .btn-sm { margin-bottom: 4px; }
+.session-detail { margin-top: 24px; padding: 20px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
+.session-detail-head, .session-event-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.session-detail h3, .session-detail h4 { margin: 0; font-weight: 600; }
+.session-detail h4 { margin-top: 24px; }
+.session-detail .detail-info { margin-top: 16px; }
+.session-detail .dl-val { word-break: break-all; }
+.session-events { margin-top: 10px; }
+.session-event { padding: 14px 0; border-bottom: 1px solid var(--border); }
+.session-event:last-child { border-bottom: 0; padding-bottom: 0; }
+.session-event-top strong { font-size: 13px; font-weight: 500; }
+.session-event time, .session-event small { color: var(--muted); font-size: 11px; }
+.session-event p { margin: 5px 0; font-size: 12px; overflow-wrap: anywhere; }
+.gateway-key-form .field { display: grid; margin-top: 20px; gap: 8px; }
+.gateway-key-form .inline { gap: 8px; }
+@media (max-width: 700px) {
+  .session-detail { padding: 14px; }
+  .session-event-top { align-items: flex-start; flex-direction: column; gap: 4px; }
+}
 .stats {
   display: flex;
   gap: 20px;

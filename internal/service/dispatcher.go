@@ -77,6 +77,13 @@ var delConvSem = make(chan struct{}, 8)
 type Dispatcher struct{}
 
 func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) (CompletionResult, error) {
+	if config.Get().SessionEnabled && prompt.Session != nil {
+		return completeSession(reqModel, prompt, onText)
+	}
+	return completeStateless(reqModel, prompt, onText)
+}
+
+func completeStateless(reqModel string, prompt Prompt, onText func(string)) (CompletionResult, error) {
 	s := config.Get()
 	var res CompletionResult
 
@@ -107,6 +114,7 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 		lease := clientFor(acct, s.Proxy)
 		lease.Lock()
 		client := lease.ClaudeAI
+		client.requestContext = prompt.Context
 		if !lease.ready {
 			if err := client.WarmUp(); err != nil {
 				lastErr = err
@@ -179,9 +187,9 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 				select {
 				case delConvSem <- struct{}{}:
 					defer func() { <-delConvSem }()
-					owner.deleteMu.Lock()
+					owner.Lock()
 					cl.DeleteConversation(cid)
-					owner.deleteMu.Unlock()
+					owner.Unlock()
 				default:
 					slog.Warn("[API] 删会话并发已满，跳过清理", "conv", cid, "email", email)
 				}

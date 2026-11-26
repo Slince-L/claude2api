@@ -14,6 +14,10 @@ type Account struct {
 	OrgUUID          string            `json:"org_uuid" gorm:"column:org_uuid"`
 	Cookies          map[string]string `json:"-" gorm:"serializer:json"`
 	Status           string            `json:"status,omitempty"`
+	Disabled         bool              `json:"disabled" gorm:"not null;default:false"`
+	CooldownUntil    *time.Time        `json:"cooldown_until,omitempty"`
+	LastError        string            `json:"last_error,omitempty"`
+	Failures         int               `json:"failures" gorm:"not null;default:0"`
 	SubscriptionPlan string            `json:"subscription_plan"`
 	CreatedAt        time.Time         `json:"created_at"`
 	UpdatedAt        time.Time         `json:"updated_at"`
@@ -60,6 +64,18 @@ func AccountByEmail(email string) *Account {
 		return nil
 	}
 	return &a
+}
+
+// AccountByID 使用稳定的数据库主键读取账号，供持久会话绑定使用。
+func AccountByID(id uint) *Account {
+	if id == 0 || db == nil {
+		return nil
+	}
+	var account Account
+	if db.First(&account, id).Error != nil {
+		return nil
+	}
+	return &account
 }
 
 // UpsertAccount 写入或更新账号。

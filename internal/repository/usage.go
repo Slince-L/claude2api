@@ -15,14 +15,15 @@ type TextUsage struct {
 }
 
 type UsageRecord struct {
-	ID           uint      `json:"id" gorm:"primaryKey"`
-	CreatedAt    time.Time `json:"created_at" gorm:"index"`
-	Account      string    `json:"account" gorm:"index"`
-	Model        string    `json:"model" gorm:"index"`
-	Endpoint     string    `json:"endpoint"`
-	Success      bool      `json:"success"`
-	DurationMs   int64     `json:"duration_ms"`
-	FirstTokenMs int64     `json:"first_token_ms"`
+	ID               uint      `json:"id" gorm:"primaryKey"`
+	CreatedAt        time.Time `json:"created_at" gorm:"index"`
+	Account          string    `json:"account" gorm:"index"`
+	Model            string    `json:"model" gorm:"index"`
+	Endpoint         string    `json:"endpoint"`
+	Success          bool      `json:"success"`
+	DurationMs       int64     `json:"duration_ms"`
+	FirstTokenMs     int64     `json:"first_token_ms"`
+	MeteringStrategy string    `json:"metering_strategy"`
 	TextUsage
 }
 

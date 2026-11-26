@@ -217,6 +217,9 @@ func runTaggedStream(endpoint, model string, prompt service.Prompt, onEvent func
 			onEvent(ev)
 		}
 	}
-	usage := logCompletion(endpoint, model, true, prompt, raw, res, err, start, firstTokenMs)
+	usage, finishErr := logCompletion(endpoint, model, true, prompt, raw, res, err, start, firstTokenMs)
+	if err == nil {
+		err = finishErr
+	}
 	return raw, usage, err
 }

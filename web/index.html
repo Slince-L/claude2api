@@ -48,6 +48,7 @@
           <button class="nav-item" data-page="overview">数据概览</button>
           <button class="nav-item" data-page="pool">号池选择</button>
           <button class="nav-item active" data-page="accounts">账号管理</button>
+          <button class="nav-item" data-page="sessions">会话管理</button>
           <button class="nav-item" data-page="keys">密钥管理</button>
           <button class="nav-item" data-page="api">API 文档</button>
           <button class="nav-item" data-page="chat">对话测试</button>
@@ -78,7 +79,7 @@
           </div>
           <p class="overview-status" id="overview-status" role="status"></p>
           <div class="overview-metrics" id="overview-metrics"></div>
-          <p class="overview-note">总量 = 输入 + 回答与工具 + 可见思考，均为文本估算，不代表计费用量。未返回思考文本不代表没有思考消耗；图片、缓存及网页对话历史未计入。</p>
+          <p class="overview-note">总量 = 输入 + 回答与工具 + 可见思考。新请求按完整逻辑历史和工具内容估算，流式与非流式使用同一规则；历史记录保留原统计口径。图片、缓存和隐藏思考未计入，不代表 Claude 官方用量。</p>
           <div class="overview-grid">
             <section class="overview-card overview-trend">
               <div class="overview-card-head"><h3>用量趋势</h3><span>估算 Token · 请求数</span></div>
@@ -188,6 +189,12 @@
               <button class="tab" data-status="expired">
                 已失效 <span class="cnt" id="cnt-expired">0</span>
               </button>
+              <button class="tab" data-status="paused">
+                已暂停 <span class="cnt" id="cnt-paused">0</span>
+              </button>
+              <button class="tab" data-status="cooldown">
+                冷却中 <span class="cnt" id="cnt-cooldown">0</span>
+              </button>
               <button class="tab" data-status="error">
                 错误 <span class="cnt" id="cnt-error">0</span>
               </button>
@@ -241,6 +248,35 @@
             </label>
           </div>
         </section>
+        <section class="page hidden sessions-page" id="page-sessions">
+          <header class="page-head">
+            <div><h2>会话管理</h2><p class="page-desc">查看网页会话绑定、恢复状态和账号迁移记录</p></div>
+            <div class="stats" id="sessions-stats" aria-live="polite"></div>
+          </header>
+          <div class="toolbar session-toolbar">
+            <button id="btn-sessions-refresh" class="btn">刷新</button>
+            <select id="session-state-filter" aria-label="按会话状态筛选">
+              <option value="all">全部状态</option><option value="active">进行中</option><option value="pending">处理中</option>
+              <option value="needs_rebuild">待重建</option><option value="uncertain">待恢复</option>
+              <option value="closed">已结束</option><option value="expired">已到期</option>
+            </select>
+            <input id="session-search" type="search" class="search-inp" placeholder="搜索用户、session、模型或账号" aria-label="搜索会话" />
+            <span class="cfg-hint">最近 100 条 · 不展示消息正文</span>
+          </div>
+          <p id="session-mode-status" class="session-mode-status" role="status"></p>
+          <div class="table-area">
+            <table class="acc-table session-table">
+              <thead><tr><th>用户范围</th><th>客户端会话</th><th>模型</th><th>网页账号</th><th>状态 / 版本</th><th>最近使用</th><th>操作</th></tr></thead>
+              <tbody id="sessions-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <section id="session-detail" class="session-detail hidden" aria-labelledby="session-detail-title">
+            <div class="session-detail-head"><h3 id="session-detail-title">会话详情</h3><button class="btn-sm" id="btn-session-detail-close">收起详情</button></div>
+            <div id="session-detail-meta" class="detail-info"></div>
+            <h4>最近事件</h4>
+            <div id="session-events" class="session-events"></div>
+          </section>
+        </section>
         <section class="page hidden" id="page-keys">
           <header class="page-head">
             <h2>密钥管理</h2>
@@ -276,13 +312,14 @@
                   <th class="col-idx">#</th>
                   <th>备注</th>
                   <th>密钥</th>
+                  <th>会话身份</th>
                   <th>创建时间</th>
                   <th class="col-act">操作</th>
                 </tr>
               </thead>
               <tbody id="keys-body">
                 <tr>
-                  <td colspan="5" class="empty">加载中…</td>
+                  <td colspan="6" class="empty">加载中…</td>
                 </tr>
               </tbody>
             </table>
@@ -567,6 +604,19 @@
             </div>
 
             <div class="settings-section">
+              <div class="block-title">持续会话</div>
+              <p class="block-desc">可信用户与 session 标识齐全时复用网页会话；缺少标识仍按独立请求处理。绑定不会被“用完自动删会话”设置立即删除。</p>
+              <div class="settings-grid">
+                <label class="field">启用会话绑定<select id="cfg-session_enabled" aria-label="启用会话绑定"><option value="false">暂不启用</option><option value="true">启用</option></select></label>
+                <label class="field">空闲保留（小时）<input id="cfg-session_retention_hours" type="number" min="1" class="inp" placeholder="168（7 天）" /></label>
+                <label class="field">排队最长等待（秒）<input id="cfg-session_queue_timeout_seconds" type="number" min="1" class="inp" placeholder="30" /></label>
+                <label class="field">等待队列上限<input id="cfg-session_queue_limit" type="number" min="1" class="inp" placeholder="8" /></label>
+                <label class="field">单轮最长请求（秒）<input id="cfg-request_timeout_seconds" type="number" min="30" class="inp" placeholder="300" /></label>
+                <label class="field">历史存储上限（MiB）<input id="cfg-session_storage_limit_mb" type="number" min="16" class="inp" placeholder="512" /></label>
+              </div>
+            </div>
+
+            <div class="settings-section">
               <div class="block-title">状态监测</div>
               <p class="block-desc">
                 后台会定时查询每个账号，更新账号状态并处理已失效账号。
@@ -701,6 +751,7 @@
     <script src="/static/vendor-tom-select.js"></script>
     <script src="/static/vendor-marked.js"></script>
     <script src="/static/overview.js"></script>
+    <script src="/static/sessions.js"></script>
     <script src="/static/app.js"></script>
   </body>
 </html>

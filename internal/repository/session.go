@@ -1,0 +1,260 @@
+package repository
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"gorm.io/gorm"
+)
+
+// ErrSessionVersionConflict 表示另一个操作已经修改会话，旧轮次不能覆盖新状态。
+var ErrSessionVersionConflict = errors.New("会话版本已经变化，请重新读取后再提交")
+
+// ConversationSession 保存逻辑会话的当前绑定和恢复资料；正文不会通过管理列表输出。
+type ConversationSession struct {
+	ID                 uint            `json:"id" gorm:"primaryKey"`
+	Scope              string          `json:"scope" gorm:"uniqueIndex:idx_session_identity;not null"`
+	UserID             string          `json:"user_id" gorm:"uniqueIndex:idx_session_identity;not null"`
+	ClientSessionID    string          `json:"client_session_id" gorm:"uniqueIndex:idx_session_identity;not null"`
+	Generation         int             `json:"generation" gorm:"not null;default:1"`
+	Version            uint64          `json:"version" gorm:"not null;default:1"`
+	Model              string          `json:"model"`
+	ConfigHash         string          `json:"config_hash"`
+	AccountID          uint            `json:"account_id" gorm:"index"`
+	AccountEmail       string          `json:"account_email"`
+	OrgUUID            string          `json:"org_uuid"`
+	ConversationUUID   string          `json:"conversation_uuid"`
+	ParentUUID         string          `json:"parent_uuid"`
+	History            json.RawMessage `json:"-" gorm:"type:text"`
+	PendingHistory     json.RawMessage `json:"-" gorm:"type:text"`
+	LastAssistant      json.RawMessage `json:"-" gorm:"type:text"`
+	LastResponse       json.RawMessage `json:"-" gorm:"type:text"`
+	LastFingerprint    string          `json:"-"`
+	PendingFingerprint string          `json:"-"`
+	State              string          `json:"state" gorm:"index;not null;default:active"`
+	LastError          string          `json:"last_error,omitempty"`
+	MigrationCount     int             `json:"migration_count" gorm:"not null;default:0"`
+	LastUsedAt         time.Time       `json:"last_used_at" gorm:"index"`
+	ExpiresAt          time.Time       `json:"expires_at" gorm:"index"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
+}
+
+// Session 保留简短名称，供调度与后台调用。
+type Session = ConversationSession
+
+// SessionEvent 只保存会话操作元数据，不保存消息正文和账号凭据。
+type SessionEvent struct {
+	ID               uint      `json:"id" gorm:"primaryKey"`
+	SessionID        uint      `json:"session_id" gorm:"index;not null"`
+	Generation       int       `json:"generation"`
+	Kind             string    `json:"kind"`
+	Reason           string    `json:"reason"`
+	FromAccountID    uint      `json:"from_account_id,omitempty"`
+	ToAccountID      uint      `json:"to_account_id,omitempty"`
+	ConversationUUID string    `json:"conversation_uuid,omitempty"`
+	CreatedAt        time.Time `json:"created_at" gorm:"index"`
+}
+
+// SessionVersion 保存被替换的网页绑定，便于迁移追踪及后续网页清理。
+type SessionVersion struct {
+	ID               uint      `json:"id" gorm:"primaryKey"`
+	SessionID        uint      `json:"session_id" gorm:"uniqueIndex:idx_session_generation;not null"`
+	Generation       int       `json:"generation" gorm:"uniqueIndex:idx_session_generation;not null"`
+	AccountID        uint      `json:"account_id"`
+	OrgUUID          string    `json:"org_uuid"`
+	ConversationUUID string    `json:"conversation_uuid"`
+	ParentUUID       string    `json:"parent_uuid"`
+	Model            string    `json:"model"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+// FindSession 按可信网关、用户和客户端会话查询；未建立绑定时返回 nil。
+func FindSession(scope, userID, clientSessionID string) (*ConversationSession, error) {
+	var session ConversationSession
+	err := db.Where("scope = ? AND user_id = ? AND client_session_id = ?", scope, userID, clientSessionID).First(&session).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &session, err
+}
+
+// SessionByID 读取当前绑定及恢复资料，返回结果仍隐藏 JSON 正文字段。
+func SessionByID(id uint) (*ConversationSession, error) {
+	var session ConversationSession
+	err := db.First(&session, id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &session, err
+}
+
+// SaveSession 保存会话；调用者须已持有本会话锁，网络请求不得放进数据库事务。
+func SaveSession(session *ConversationSession) error {
+	if session == nil {
+		return errors.New("缺少需要保存的会话")
+	}
+	return db.Transaction(func(tx *gorm.DB) error { return saveSession(tx, session, nil) })
+}
+
+// SaveSessionVersion 使用预期版本提交，防止后台操作或旧请求覆盖最新会话。
+func SaveSessionVersion(session *ConversationSession, expected uint64) error {
+	if session == nil || session.ID == 0 {
+		return errors.New("会话尚未建立，不能提交已有版本")
+	}
+	return db.Transaction(func(tx *gorm.DB) error { return saveSession(tx, session, &expected) })
+}
+
+func saveSession(tx *gorm.DB, session *ConversationSession, expected *uint64) error {
+	if session.ID == 0 {
+		if session.Generation <= 0 {
+			session.Generation = 1
+		}
+		if session.Version == 0 {
+			session.Version = 1
+		}
+		if session.State == "" {
+			session.State = "active"
+		}
+		return tx.Create(session).Error
+	}
+	var previous ConversationSession
+	if err := tx.First(&previous, session.ID).Error; err != nil {
+		return err
+	}
+	if expected != nil && previous.Version != *expected {
+		return ErrSessionVersionConflict
+	}
+	if session.Generation > previous.Generation && previous.ConversationUUID != "" {
+		version := SessionVersion{SessionID: previous.ID, Generation: previous.Generation, AccountID: previous.AccountID, OrgUUID: previous.OrgUUID, ConversationUUID: previous.ConversationUUID, ParentUUID: previous.ParentUUID, Model: previous.Model}
+		if err := tx.Where("session_id = ? AND generation = ?", previous.ID, previous.Generation).FirstOrCreate(&version).Error; err != nil {
+			return err
+		}
+	}
+	session.Version = previous.Version + 1
+	return tx.Save(session).Error
+}
+
+// ListSessions 仅加载列表元数据，避免把历史正文放进管理页和内存。
+func ListSessions(limit int) ([]ConversationSession, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	result := []ConversationSession{}
+	err := db.Omit("History", "PendingHistory", "LastAssistant", "LastResponse").Order("last_used_at DESC, id DESC").Limit(limit).Find(&result).Error
+	return result, err
+}
+
+// AddSessionEvent 记录一条后台可见事件。
+func AddSessionEvent(event *SessionEvent) error {
+	if event == nil || event.SessionID == 0 {
+		return errors.New("缺少事件所属会话")
+	}
+	return db.Create(event).Error
+}
+
+// ListSessionEvents 返回指定会话最近的操作记录。
+func ListSessionEvents(sessionID uint, limit int) ([]SessionEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	result := []SessionEvent{}
+	err := db.Where("session_id = ?", sessionID).Order("id DESC").Limit(limit).Find(&result).Error
+	return result, err
+}
+
+// MarkSessionReset 保留恢复资料，将会话标记为下轮重建。
+func MarkSessionReset(id uint, reason string) error {
+	return setSessionState(id, "needs_rebuild", "reset", reason)
+}
+
+// CloseSession 结束当前绑定，仍保留历史供审计及保留期内恢复。
+func CloseSession(id uint, reason string) error {
+	return setSessionState(id, "closed", "closed", reason)
+}
+
+func setSessionState(id uint, state, kind, reason string) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		var session ConversationSession
+		if err := tx.First(&session, id).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&session).Updates(map[string]any{"state": state, "last_error": reason, "version": session.Version + 1}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&SessionEvent{SessionID: id, Generation: session.Generation, Kind: kind, Reason: reason, FromAccountID: session.AccountID, ConversationUUID: session.ConversationUUID}).Error
+	})
+}
+
+// CountActiveByAccount 统计仍可能续接的绑定，不把关闭和过期会话算作活跃。
+func CountActiveByAccount(accountID uint) (int64, error) {
+	var count int64
+	err := db.Model(&ConversationSession{}).Where("account_id = ? AND state NOT IN ? AND expires_at > ?", accountID, []string{"closed", "expired"}, time.Now().UTC()).Count(&count).Error
+	return count, err
+}
+
+// ListExpiredSessions 供有界清理任务读取候选，进行中的轮次不会被列入。
+func ListExpiredSessions(now time.Time, limit int) ([]ConversationSession, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	result := []ConversationSession{}
+	err := db.Where("expires_at <= ? AND state NOT IN ?", now, []string{"pending", "expired"}).Order("expires_at ASC").Limit(limit).Find(&result).Error
+	return result, err
+}
+
+// PurgeSessionPayload 清除已到期的正文，保留有限绑定元数据供网页删除重试。
+func PurgeSessionPayload(id uint) error {
+	return db.Model(&ConversationSession{}).Where("id = ? AND state <> ?", id, "pending").Updates(map[string]any{
+		"state": "expired", "history": nil, "pending_history": nil, "last_assistant": nil, "last_response": nil,
+		"last_fingerprint": "", "pending_fingerprint": "",
+	}).Error
+}
+
+// RecoverPendingSessions 在服务启动时把未确认的轮次转为不确定，不能盲目重发。
+func RecoverPendingSessions() error {
+	return db.Model(&ConversationSession{}).Where("state = ?", "pending").Updates(map[string]any{"state": "uncertain", "last_error": "服务重启时上一轮尚未确认完成"}).Error
+}
+
+// SessionStorageBytes 统计恢复正文占用，供发送前的软容量检查。
+func SessionStorageBytes() (int64, error) {
+	var bytes int64
+	err := db.Model(&ConversationSession{}).Select("COALESCE(SUM(COALESCE(length(CAST(history AS BLOB)), 0) + COALESCE(length(CAST(pending_history AS BLOB)), 0) + COALESCE(length(CAST(last_assistant AS BLOB)), 0) + COALESCE(length(CAST(last_response AS BLOB)), 0)), 0)").Scan(&bytes).Error
+	if err != nil {
+		return 0, fmt.Errorf("统计会话存储失败: %w", err)
+	}
+	return bytes, nil
+}
+
+// ListSessionVersions 读取历史网页绑定，供到期清理逐个处理。
+func ListSessionVersions(sessionID uint) ([]SessionVersion, error) {
+	result := []SessionVersion{}
+	err := db.Where("session_id = ?", sessionID).Order("generation ASC").Find(&result).Error
+	return result, err
+}
+
+// WalkActiveSessionHistories 逐条读取尚未清理的恢复历史，供附件引用清理使用。
+// 回调同步执行且不应再次访问数据库，避免单连接 SQLite 等待自身释放游标。
+func WalkActiveSessionHistories(visit func(json.RawMessage) error) error {
+	rows, err := db.Model(&ConversationSession{}).Select("history", "pending_history").Where("state <> ?", "expired").Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var history, pending []byte
+		if err := rows.Scan(&history, &pending); err != nil {
+			return err
+		}
+		for _, raw := range [][]byte{history, pending} {
+			if len(raw) > 0 {
+				if err := visit(json.RawMessage(raw)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return rows.Err()
+}

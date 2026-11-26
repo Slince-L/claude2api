@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"claude2api/internal/repository"
+	"claude2api/internal/utils"
 
 	"github.com/gin-gonic/gin"
 )
@@ -28,5 +29,5 @@ func AdminUsage(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "用量读取失败，请稍后重试"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"usage": usage, "token_source": "estimated", "current_token_method": "cl100k_base", "cache_tokens": nil})
+	c.JSON(http.StatusOK, gin.H{"usage": usage, "token_source": "estimated", "current_token_method": utils.TokenMeteringStrategy, "cache_tokens": nil})
 }

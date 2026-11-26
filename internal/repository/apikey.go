@@ -3,15 +3,21 @@ package repository
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"strings"
+
+	"gorm.io/gorm"
 )
 
 // APIKey 是访问密钥。
 type APIKey struct {
-	ID        int64  `json:"id" gorm:"primaryKey"`
-	Key       string `json:"key" gorm:"uniqueIndex;not null;column:key"`
-	Name      string `json:"name" gorm:"not null;default:''"`
-	Enabled   bool   `json:"enabled" gorm:"not null;default:true"`
-	CreatedAt string `json:"created_at" gorm:"not null;default:''"`
+	ID               int64  `json:"id" gorm:"primaryKey"`
+	Key              string `json:"key" gorm:"uniqueIndex;not null;column:key"`
+	Name             string `json:"name" gorm:"not null;default:''"`
+	Enabled          bool   `json:"enabled" gorm:"not null;default:true"`
+	CreatedAt        string `json:"created_at" gorm:"not null;default:''"`
+	GatewayNamespace string `json:"gateway_namespace"`
+	TrustedIdentity  bool   `json:"trusted_identity" gorm:"not null;default:false"`
 }
 
 // GenerateAPIKey 生成随机密钥。
@@ -66,4 +72,35 @@ func ValidateAPIKey(value string) bool {
 		return false
 	}
 	return cnt > 0
+}
+
+// APIKeyByValue 返回有效接入密钥的配置，调用者不得将 Key 字段写入日志。
+func APIKeyByValue(value string) *APIKey {
+	if value == "" || db == nil {
+		return nil
+	}
+	var key APIKey
+	if db.Where("key = ? AND enabled = ?", value, true).First(&key).Error != nil {
+		return nil
+	}
+	return &key
+}
+
+// UpdateAPIKeyGateway 配置该接入密钥的可信网关范围，轮换密钥可复用相同命名空间。
+func UpdateAPIKeyGateway(id int64, namespace string, trusted bool) error {
+	namespace = strings.TrimSpace(namespace)
+	if trusted && namespace == "" {
+		return errors.New("启用可信身份前，请填写网关命名空间")
+	}
+	result := db.Model(&APIKey{}).Where("id = ?", id).Updates(map[string]any{
+		"gateway_namespace": namespace,
+		"trusted_identity":  trusted,
+	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }

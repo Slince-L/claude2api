@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 
@@ -50,7 +51,11 @@ func (account ClaudeAccount) UserInfo() *UserInfo {
 
 // SseEvent 是 completion SSE 事件。
 type SseEvent struct {
-	Type         string `json:"type"`
+	Type    string `json:"type"`
+	Message struct {
+		UUID       string `json:"uuid"`
+		ParentUUID string `json:"parent_uuid"`
+	} `json:"message"`
 	ContentBlock struct {
 		Type string `json:"type"`
 	} `json:"content_block"`
@@ -75,12 +80,37 @@ type Prompt struct {
 	Temperature *float64
 	TopP        *float64
 	Stop        []string
+	Context     context.Context
+	ParentUUID  string
+	Session     *SessionInput
 }
 
 type CompletionResult struct {
-	Account    string
-	StatusCode int
-	Usage      *repository.UsageRecord
+	Account      string
+	StatusCode   int
+	Usage        *repository.UsageRecord
+	Finish       func(json.RawMessage, string, error) error
+	ReplayOutput string
+	Replayed     bool
+}
+
+// SessionInput 保存请求的可信范围和完整逻辑历史，实际转发文本可仅包含新增轮次。
+type SessionInput struct {
+	Scope      string
+	UserID     string
+	ClientID   string
+	APIKeyID   string
+	Messages   json.RawMessage
+	ConfigHash string
+	Release    func()
+	Render     func(json.RawMessage) (string, error)
+}
+
+// CompletionState 只在明确终止后允许成为下一轮的网页父消息。
+type CompletionState struct {
+	AssistantUUID string
+	ParentUUID    string
+	Completed     bool
 }
 
 type CompletionError struct {

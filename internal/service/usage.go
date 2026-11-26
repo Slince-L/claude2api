@@ -29,6 +29,7 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 		defer reader.Close()
 		decoder := ssestream.NewDecoder(&http.Response{Body: reader})
 		var output, thinking strings.Builder
+		outputObserved, thinkingObserved := false, false
 		flush := func() {
 			record.OutputTokens += utils.EstimateTokens(output.String())
 			record.ThinkingTokens += utils.EstimateTokens(thinking.String())
@@ -66,10 +67,13 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				switch event.Delta.Type {
 				case "text_delta":
 					output.WriteString(event.Delta.Text)
+					outputObserved = outputObserved || event.Delta.Text != ""
 				case "thinking_delta":
 					thinking.WriteString(event.Delta.Thinking)
+					thinkingObserved = thinkingObserved || event.Delta.Thinking != ""
 				case "input_json_delta":
 					output.WriteString(event.Delta.PartialJSON)
+					outputObserved = outputObserved || event.Delta.PartialJSON != ""
 				}
 				if record.FirstTokenMs == 0 && output.Len()+thinking.Len() > 0 {
 					record.FirstTokenMs = time.Since(record.CreatedAt).Milliseconds()
@@ -92,6 +96,14 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 			slog.Warn("[账号用量] 读取失败", "email", record.Account, "err", err)
 		}
 		flush()
+		// 短语义项向整数截断可能为零；完整非空输出只在汇总后保底一次。
+		if record.OutputTokens+record.ThinkingTokens == 0 {
+			if outputObserved {
+				record.OutputTokens = 1
+			} else if thinkingObserved {
+				record.ThinkingTokens = 1
+			}
+		}
 		record.Success = completed && !failed
 		record.DurationMs = time.Since(record.CreatedAt).Milliseconds()
 		if record.Endpoint == "mirror" {

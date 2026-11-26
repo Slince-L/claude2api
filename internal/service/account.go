@@ -11,6 +11,7 @@ import (
 
 // PublicAccount 是前端账号视图。
 type PublicAccount struct {
+	ID               uint                      `json:"id"`
 	Email            string                    `json:"email"`
 	OrgUUID          string                    `json:"org_uuid"`
 	Status           string                    `json:"status,omitempty"`
@@ -22,6 +23,10 @@ type PublicAccount struct {
 	UsageUpdatedAt   *time.Time                `json:"usage_updated_at"`
 	Models           []repository.AccountModel `json:"models"`
 	ModelsUpdatedAt  *time.Time                `json:"models_updated_at"`
+	Disabled         bool                      `json:"disabled"`
+	CooldownUntil    *time.Time                `json:"cooldown_until,omitempty"`
+	LastError        string                    `json:"last_error,omitempty"`
+	Failures         int                       `json:"failures"`
 }
 
 func SessionKey(account *repository.Account) string {
@@ -32,7 +37,8 @@ func SessionKey(account *repository.Account) string {
 }
 
 func AccountUsable(account *repository.Account) bool {
-	return SessionKey(account) != "" && account.Status != "expired"
+	return SessionKey(account) != "" && !account.Disabled && account.Status != "expired" &&
+		(account.CooldownUntil == nil || !account.CooldownUntil.After(time.Now().UTC()))
 }
 
 func AccountByEmail(email string) *repository.Account {
@@ -48,6 +54,7 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 		return nil
 	}
 	return &PublicAccount{
+		ID:               account.ID,
 		Email:            account.Email,
 		OrgUUID:          account.OrgUUID,
 		Status:           account.Status,
@@ -59,6 +66,10 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 		UsageUpdatedAt:   account.UsageUpdatedAt,
 		Models:           AccountModels(account),
 		ModelsUpdatedAt:  account.ModelsUpdatedAt,
+		Disabled:         account.Disabled,
+		CooldownUntil:    account.CooldownUntil,
+		LastError:        account.LastError,
+		Failures:         account.Failures,
 	}
 }
 
@@ -127,16 +138,30 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 				slog.Warn("[账号刷新] 会话失效，已移除账号", "email", account.Email)
 				return nil, true
 			}
-			repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "expired" })
+			repository.UpdateAccount(account.Email, func(a *repository.Account) {
+				a.Status, a.LastError = "expired", "登录已失效，请重新导入 sessionKey"
+				a.CooldownUntil = nil
+				a.Failures++
+			})
 			return repository.AccountByEmail(account.Email), false
 		}
-		repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "error" })
+		repository.UpdateAccount(account.Email, func(a *repository.Account) {
+			a.Status, a.LastError = "error", "账号查询暂未完成，请稍后重试"
+			until := time.Now().UTC().Add(30 * time.Second)
+			a.CooldownUntil = &until
+			a.Failures++
+		})
 		slog.Warn("[账号刷新] 查询失败，保留账号", "email", account.Email, "err", err)
 		return repository.AccountByEmail(account.Email), false
 	}
 
 	repository.UpdateAccount(account.Email, func(a *repository.Account) {
 		a.Email, a.OrgUUID, a.Status = info.Email, info.OrgUUID, "active"
+		a.LastError, a.Failures = "", 0
+		// 手工验证登录成功不代表限流窗口已经恢复，保留仍有效的冷却。
+		if a.CooldownUntil != nil && !a.CooldownUntil.After(time.Now().UTC()) {
+			a.CooldownUntil = nil
+		}
 		a.SubscriptionPlan = info.SubscriptionPlan
 		now := time.Now().UTC()
 		a.Models, a.ModelsUpdatedAt = info.Models, &now

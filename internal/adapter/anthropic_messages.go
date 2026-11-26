@@ -69,6 +69,17 @@ func AnthropicMessages(c *gin.Context) {
 	prompt.ForceInline = len(tools) > 0
 	prompt.Text += "\n\nContinue the conversation above with only the assistant's next response."
 	prompt.RawRequest = raw
+	if err := attachAnthropicSession(c, req, &prompt); err != nil {
+		apiError(c, 400, err.Error())
+		return
+	}
+	if prompt.Session != nil {
+		defer func() {
+			if prompt.Session.Release != nil {
+				prompt.Session.Release()
+			}
+		}()
+	}
 	prompt.MaxTokens, prompt.Temperature, prompt.TopP, prompt.Stop = req.MaxTokens, req.Temperature, req.TopP, req.StopSequences
 	if len(tools) > 0 {
 		if req.Stream {
@@ -276,10 +287,10 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 	}
 	stop := "end_turn"
 	if parsed.IsToolCall() {
-		for _, tc := range parsed.ToolCalls {
+		for index, tc := range parsed.ToolCalls {
 			content = append(content, gin.H{
 				"type":  "tool_use",
-				"id":    newAnthropicToolID(),
+				"id":    sessionToolID(prompt, index),
 				"name":  tc.Name,
 				"input": tc.Arguments,
 			})
@@ -309,6 +320,7 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream := newMessageStream(c, model)
 	stopReason := "end_turn"
+	toolIndex := 0
 
 	_, usage, err := runTaggedStream("messages", model, prompt, func(ev TaggedStreamEvent) {
 		switch ev.Type {
@@ -326,8 +338,9 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 		case EventToolCall:
 			stopReason = "tool_use"
 			stream.open(gin.H{
-				"type": "tool_use", "id": newAnthropicToolID(), "name": ev.Name, "input": gin.H{},
+				"type": "tool_use", "id": sessionToolID(prompt, toolIndex), "name": ev.Name, "input": gin.H{},
 			})
+			toolIndex++
 			stream.delta(gin.H{"type": "input_json_delta", "partial_json": argsJSON(ev.Arguments)})
 			stream.close()
 		}
