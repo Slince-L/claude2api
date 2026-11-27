@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -93,14 +92,7 @@ func saveCurrentSession(session *repository.ConversationSession) error {
 }
 
 func pickSessionAccount(model string, excluded map[uint]bool) *repository.Account {
-	count := len(repository.LoadAccounts())
-	for i := 0; i < count; i++ {
-		account := pickAPIAccount(model)
-		if account != nil && !excluded[account.ID] {
-			return account
-		}
-	}
-	return nil
+	return pickAPIAccount(model, excluded)
 }
 
 func markSessionAccountFailure(account *repository.Account, status int, err error) {
@@ -114,15 +106,6 @@ func markSessionAccountFailure(account *repository.Account, status int, err erro
 			return
 		}
 		until := time.Now().UTC().Add(30 * time.Second)
-		if status == 429 {
-			a.Status = "rate_limited"
-			duration := time.Minute
-			var upstream *CompletionError
-			if errors.As(err, &upstream) && upstream.RetryAfterSeconds > 0 {
-				duration = time.Duration(upstream.RetryAfterSeconds) * time.Second
-			}
-			until = time.Now().UTC().Add(duration)
-		}
 		a.CooldownUntil = &until
 	})
 }

@@ -18,6 +18,7 @@ const webRootUUID = "00000000-0000-4000-8000-000000000000"
 
 // completeSession 将稳定绑定与轮次恢复分开；只有真实账号不可用或原 chat 丢失才替换绑定。
 func completeSession(model string, prompt Prompt, onText func(string)) (res CompletionResult, runErr error) {
+	releaseAccountCooldowns()
 	settings, input := config.Get(), prompt.Session
 	ctx := prompt.Context
 	if ctx == nil {
@@ -98,6 +99,19 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		stopLock()
 		if lockErr != nil {
 			return res, sessionError(429, "账号繁忙，请稍后重试: %v", lockErr)
+		}
+		orgUUID := session.OrgUUID
+		if candidate {
+			orgUUID = session.CandidateOrgUUID
+			if orgUUID == "" {
+				lease.Unlock()
+				return res, failBoundRequest(session, errors.New("旧候选缺少组织记录，请保留会话并核对候选所属组织"), 409)
+			}
+		}
+		account, runErr = prepareAccountClient(lease, account, settings.Proxy, model, orgUUID)
+		if runErr != nil {
+			lease.Unlock()
+			return res, failBoundRequest(session, runErr, 429)
 		}
 		client := lease.ClaudeAI
 		client.requestContext = ctx
@@ -228,18 +242,18 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 				res.Usage.Account = account.Email
 			}
 			persistSessionKey(account.Email, client, SessionKey(account))
-			if account.CooldownUntil != nil || account.Status == "rate_limited" {
-				repository.UpdateAccount(account.Email, func(a *repository.Account) {
-					a.CooldownUntil = nil
-					a.Status = "active"
-					a.LastError = ""
-					a.Failures = 0
-				})
-			}
 			lease.Unlock()
 			res.StatusCode = 200
 			res.Finish = sessionFinish(session, turn, account, candidate, input, model, res.Usage, output.String())
 			return res, nil
+		}
+		// 先持久登记上游429再解锁，等待该账号的请求才能看到最新冷却。
+		limited := upstreamRateLimit(runErr)
+		if limited != nil {
+			if saveErr := coolAccount(account, lease, runErr); saveErr != nil {
+				lease.Unlock()
+				return res, failBoundRequest(session, saveErr, 503)
+			}
 		}
 		lease.Unlock()
 		if status == 0 {
@@ -254,8 +268,21 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 			// completion 的 404 也必须只读确认，不能把其他资源问题当成 chat 已丢失。
 			if !errors.As(runErr, &missing) {
 				lease.Lock()
+				if _, prepareErr := prepareAccountClient(lease, account, settings.Proxy, model, account.OrgUUID); prepareErr != nil {
+					lease.Unlock()
+					return res, failBoundRequest(session, prepareErr, 429)
+				}
+				client = lease.ClaudeAI
 				client.requestContext = ctx
 				_, checkErr := client.GetConversation(convID)
+				if upstreamRateLimit(checkErr) != nil {
+					if saveErr := coolAccount(account, lease, checkErr); saveErr != nil {
+						lease.Unlock()
+						return res, failBoundRequest(session, saveErr, 503)
+					}
+					lease.Unlock()
+					return res, failBoundRequest(session, checkErr, 429)
+				}
 				lease.Unlock()
 				if !errors.As(checkErr, &missing) {
 					return res, failBoundRequest(session, runErr, status)
@@ -268,8 +295,10 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 				continue
 			}
 		}
-		if (status == 401 || status == 429 || strings.Contains(runErr.Error(), "account_session_invalid")) && output.Len() == 0 {
-			markSessionAccountFailure(account, status, runErr)
+		if (status == 401 || (limited != nil && limited.UpstreamStage == "completion") || strings.Contains(runErr.Error(), "account_session_invalid")) && output.Len() == 0 {
+			if limited == nil {
+				markSessionAccountFailure(account, status, runErr)
+			}
 			if status == 429 {
 				_ = sessionEvent(session, "account_rate_limited", "网页生成上游返回 429，原账号进入冷却并暂停调度", account.ID, 0)
 			} else {
@@ -278,10 +307,11 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 			tried[account.ID] = true
 			if candidate {
 				// 首次绑定或迁移候选也可能限流；保留该 chat 的清理引用，再选其他账号。
-				if err := repository.AddSessionEvent(&repository.SessionEvent{SessionID: session.ID, Generation: session.CandidateGeneration, Kind: "candidate_discarded", Reason: "候选账号登录失效或限流，未替换正式绑定", ToAccountID: account.ID, ConversationUUID: convID}); err != nil {
+				if err := repository.AddSessionEvent(&repository.SessionEvent{SessionID: session.ID, Generation: session.CandidateGeneration, Kind: "candidate_discarded", Reason: "候选账号登录失效或限流，未替换正式绑定", ToAccountID: account.ID, OrgUUID: session.CandidateOrgUUID, ConversationUUID: convID}); err != nil {
 					return res, failBoundRequest(session, err, 502)
 				}
 				session.CandidateAccountID = 0
+				session.CandidateOrgUUID = ""
 				session.CandidateConversationUUID = ""
 				session.CandidateGeneration = 0
 				session.CandidateReason = ""
@@ -369,6 +399,7 @@ func selectBoundAccount(session *repository.ConversationSession, model string, t
 		reason = "new_session"
 	}
 	session.CandidateAccountID = account.ID
+	session.CandidateOrgUUID = account.OrgUUID
 	session.CandidateConversationUUID = uuid.NewString()
 	session.CandidateGeneration = session.Generation + 1
 	if session.ConversationUUID == "" && session.Generation <= 1 {
@@ -477,6 +508,7 @@ func sessionFinish(session *repository.ConversationSession, turn *repository.Ses
 				session.MigrationCount++
 			}
 			session.CandidateAccountID = 0
+			session.CandidateOrgUUID = ""
 			session.CandidateConversationUUID = ""
 			session.CandidateGeneration = 0
 			session.CandidateReason = ""

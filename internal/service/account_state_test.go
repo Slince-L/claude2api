@@ -9,7 +9,7 @@ import (
 
 // 暂停、失效和有效冷却不得进入选号；冷却到期后允许重新探测。
 func TestAccountUsableRuntimeState(t *testing.T) {
-	account := &repository.Account{ID: 7, Cookies: map[string]string{"sessionKey": "test-key"}, Status: "active"}
+	account := &repository.Account{ID: 7, OrgUUID: "test-org", SubscriptionPlan: "claude_pro", Cookies: map[string]string{"sessionKey": "test-key"}, Status: "active"}
 	if !AccountUsable(account) {
 		t.Fatal("正常账号应可用")
 	}

@@ -113,10 +113,11 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 400 {
-		return &CompletionError{StatusCode: resp.StatusCode, Err: fmt.Errorf("网页会话初始化 HTTP %d", resp.StatusCode)}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return upstreamHTTPError("warmup", resp.StatusCode, body, resp.Header.Get("Retry-After"), fmt.Sprintf("网页会话初始化 HTTP %d", resp.StatusCode))
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
@@ -138,7 +139,7 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	}
 	slog.Debug("[ClaudeAI] GetUserInfo 响应", "status", resp.StatusCode, "body", utils.Truncate(string(body), 500))
 	if resp.StatusCode != fhttp.StatusOK {
-		return nil, &CompletionError{StatusCode: resp.StatusCode, Err: fmt.Errorf("查询账号信息 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))}
+		return nil, upstreamHTTPError("account", resp.StatusCode, body, resp.Header.Get("Retry-After"), fmt.Sprintf("查询账号信息 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200)))
 	}
 
 	var acct ClaudeAccount
@@ -147,6 +148,9 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	}
 
 	info := acct.UserInfo()
+	if info.OrgUUID == "" {
+		return info, errNoChatSubscription
+	}
 	claudeAI.orgUUID = info.OrgUUID
 	return info, nil
 }
@@ -188,7 +192,7 @@ func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
 			return out, fmt.Errorf("读取响应体失败: %w", err)
 		}
 		if resp.StatusCode != fhttp.StatusOK {
-			return out, fmt.Errorf("上传文件 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+			return out, upstreamHTTPError("upload", resp.StatusCode, body, resp.Header.Get("Retry-After"), fmt.Sprintf("上传文件 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200)))
 		}
 
 		var r struct {
@@ -202,10 +206,11 @@ func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
 }
 
 // DeleteConversation 删除会话。
-func (claudeAI *ClaudeAI) DeleteConversation(convID string) {
+func (claudeAI *ClaudeAI) DeleteConversation(convID string) error {
 	if claudeAI.orgUUID == "" || convID == "" {
-		return
+		return nil
 	}
+	var lastErr error
 	target := fmt.Sprintf("%s/api/organizations/%s/chat_conversations/%s", claudeAIBaseURL, claudeAI.orgUUID, convID)
 	for i := 0; i < 3; i++ {
 		reqBody, _ := json.Marshal(map[string]string{"uuid": convID})
@@ -217,18 +222,28 @@ func (claudeAI *ClaudeAI) DeleteConversation(convID string) {
 			req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
 			resp, doErr := claudeAI.client.Do(req)
 			if doErr == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 				resp.Body.Close()
 				if resp.StatusCode == fhttp.StatusOK || resp.StatusCode == fhttp.StatusNoContent {
 					cancel()
-					return
+					return nil
 				}
+				lastErr = upstreamHTTPError("delete", resp.StatusCode, body, resp.Header.Get("Retry-After"), fmt.Sprintf("删除网页会话 HTTP %d", resp.StatusCode))
+				if resp.StatusCode == fhttp.StatusTooManyRequests {
+					cancel()
+					return lastErr
+				}
+			} else {
+				lastErr = doErr
 			}
+		} else {
+			lastErr = err
 		}
 		cancel()
 		time.Sleep(2 * time.Second)
 	}
 	slog.Warn("[ClaudeAI] 删除会话失败", "conv", convID)
+	return lastErr
 }
 
 // BigContextAttachment 构造长上下文附件。
@@ -268,9 +283,9 @@ func (claudeAI *ClaudeAI) updatePaprika(value any) error {
 		return fmt.Errorf("更新设置失败: %w", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted {
-		return fmt.Errorf("更新设置 HTTP %d", resp.StatusCode)
+		return upstreamHTTPError("settings", resp.StatusCode, body, resp.Header.Get("Retry-After"), fmt.Sprintf("更新设置 HTTP %d", resp.StatusCode))
 	}
 	return nil
 }
@@ -327,7 +342,7 @@ func (claudeAI *ClaudeAI) CreateConversationWithID(model string, think bool, con
 		return "", fmt.Errorf("读取响应体失败: %w", err)
 	}
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
-		return "", &CompletionError{StatusCode: resp.StatusCode, RetryAfterSeconds: retryAfterSeconds(resp.Header.Get("Retry-After")), Err: fmt.Errorf("创建会话 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))}
+		return "", upstreamHTTPError("create", resp.StatusCode, body, resp.Header.Get("Retry-After"), fmt.Sprintf("创建会话 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200)))
 	}
 
 	var out struct {
@@ -368,8 +383,8 @@ func (claudeAI *ClaudeAI) GetConversation(convID string) (*WebConversation, erro
 		return nil, &ConversationMissingError{StatusCode: resp.StatusCode}
 	}
 	if resp.StatusCode != fhttp.StatusOK {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil, &CompletionError{StatusCode: resp.StatusCode, Err: fmt.Errorf("原网页会话核对 HTTP %d，请稍后重试或检查账号状态", resp.StatusCode)}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, upstreamHTTPError("conversation", resp.StatusCode, body, resp.Header.Get("Retry-After"), fmt.Sprintf("原网页会话核对 HTTP %d，请稍后重试或检查账号状态", resp.StatusCode))
 	}
 	var conversation WebConversation
 	// 一次只核对一个 chat；超过上限不能当作不存在，更不能自动换绑。
@@ -497,8 +512,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 
 	if resp.StatusCode == fhttp.StatusTooManyRequests {
 		body, _ := io.ReadAll(resp.Body)
-		retryAfter := retryAfterSeconds(resp.Header.Get("Retry-After"))
-		return 429, nil, &CompletionError{StatusCode: 429, RetryAfterSeconds: retryAfter, Err: fmt.Errorf("网页账号暂时限流，请稍后重试: %s", string(body))}
+		return 429, nil, upstreamHTTPError("completion", 429, body, resp.Header.Get("Retry-After"), fmt.Sprintf("网页账号暂时限流，请稍后重试: %s", string(body)))
 	}
 	if resp.StatusCode != fhttp.StatusOK {
 		body, readErr := io.ReadAll(resp.Body)

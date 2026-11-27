@@ -136,9 +136,13 @@ sk-ant-sid01-yyyyyyyy
 
 导入任务会在后台执行，并自动查询账号信息。`sessionKey` 等同于账号登录凭据，请妥善保管。
 
+导入、刷新和巡检按返回顺序遍历组织，选择第一个属于 Pro、Max、Ultra 档位且具有 `chat` 能力的组织，组织、套餐和模型取自同一项。没有符合条件的组织时明确提示，不将 API 专用组织的模型目录当作网页聊天权限。
+
+真实上游429会暂停整个账号的分配，优先等待上游明确的额度恢复时间，并结合 `Retry-After`；未给有效时间时默认冷却10分钟。刷新、重导入和重启不会提前解除冷却，到期才恢复调度资格，再次429则重新冷却。
+
 ### 支持的模型
 
-`GET /v1/models` 汇总可用账号当前套餐支持的模型。Claude.ai `GET /api/account` 的 `memberships[].organization.claude_ai_bootstrap_models_config` 是通用目录，不能直接当成账号权限：过滤 `inactive: true` 后，还需结合 `analytics_subscription_plan` 筛选。Free 仅保留 Sonnet、Haiku，Opus、Fable 属于付费套餐，依据 [Claude 官方套餐说明](https://academy.claude.com/tutorials/choosing-the-right-claude-model)。仅为 `paprika_modes` 包含 `extended` 的模型提供 `-thinking` 版本。字段依据 2026-10-29 捕获的 [Free 账号真实响应](internal/service/testdata/account_models.json)。
+`GET /v1/models` 汇总可用账号所选付费网页组织支持的模型。Claude.ai `GET /api/account` 的 `memberships[].organization.claude_ai_bootstrap_models_config` 是通用目录，不能直接当成账号权限：必须先选中符合要求的订阅组织，再过滤 `inactive: true`。仅为 `paprika_modes` 包含 `extended` 的模型提供 `-thinking` 版本。当前组织选择只接受明确的 Pro、Max、Ultra 套餐名，并验证 `chat` 能力；Free、API 专用组织及未知档位不参与调度。
 
 导入账号、手动刷新账号和定期巡检都会同步套餐和模型目录。升级后先刷新已有账号；没有套餐或模型记录时返回空列表，不使用旧名单兜底。账号页、在线测试、`/v1/models` 和账号调度共用套餐筛选规则；实际调用仍受账号当前额度及组织权限限制。
 

@@ -80,20 +80,28 @@ func cleanupSessions() error {
 		versions = append(versions, discarded...)
 		versions = append(versions, repository.SessionVersion{AccountID: current.AccountID, ConversationUUID: current.ConversationUUID, OrgUUID: current.OrgUUID})
 		if current.CandidateConversationUUID != "" {
-			versions = append(versions, repository.SessionVersion{AccountID: current.CandidateAccountID, ConversationUUID: current.CandidateConversationUUID})
+			versions = append(versions, repository.SessionVersion{AccountID: current.CandidateAccountID, OrgUUID: current.CandidateOrgUUID, ConversationUUID: current.CandidateConversationUUID})
 		}
 		for _, version := range versions {
 			for _, account := range repository.LoadAccounts() {
-				if account.ID != version.AccountID || version.ConversationUUID == "" || SessionKey(&account) == "" || account.Status == "expired" {
+				if account.ID != version.AccountID || version.ConversationUUID == "" || version.OrgUUID == "" || !AccountUsable(&account) {
 					continue
 				}
 				lease := clientFor(&account, config.Get().Proxy)
 				if !lease.TryLock() {
 					continue
 				}
+				if _, prepareErr := prepareAccountClient(lease, &account, config.Get().Proxy, "", version.OrgUUID); prepareErr != nil {
+					lease.Unlock()
+					continue
+				}
 				deleteCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 				lease.ClaudeAI.requestContext = deleteCtx
-				lease.ClaudeAI.DeleteConversation(version.ConversationUUID)
+				if deleteErr := lease.ClaudeAI.DeleteConversation(version.ConversationUUID); upstreamRateLimit(deleteErr) != nil {
+					if saveErr := coolAccount(&account, lease, deleteErr); saveErr != nil {
+						slog.Error("[账号冷却] 清理限流暂未保存", "err", saveErr)
+					}
+				}
 				stop()
 				lease.Unlock()
 			}

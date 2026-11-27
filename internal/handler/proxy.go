@@ -68,6 +68,7 @@ type proxyCtx struct {
 	ucOrig         string
 	usage          *repository.UsageRecord
 	inputTokens    int
+	upstreamErr    error
 }
 
 type ctxKey struct{}
@@ -155,6 +156,12 @@ func proxyModifyResponse(resp *http.Response) error {
 	}
 	ct := resp.Header.Get("content-type")
 	isStream := strings.Contains(ct, "text/event-stream")
+	if pc.onMain && resp.StatusCode == http.StatusTooManyRequests && resp.Request.URL.Hostname() == upstreamHost {
+		// 仅观察主站真实429；把已读前缀拼回，客户端仍收到完整上游响应。
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body = readCloserPair{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		pc.upstreamErr = service.AccountRateLimitError(body, resp.Header.Get("Retry-After"))
+	}
 
 	keys := make([]string, 0, len(resp.Header))
 	for k := range resp.Header {
@@ -381,7 +388,14 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		selected = artifactEmail
 		http.SetCookie(w, &http.Cookie{Name: "pool_acct", Value: artifactEmail, Path: "/", MaxAge: 31536000})
 	}
-	record := service.AccountByEmail(selected)
+	accountRequest := onMain && strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/assets" && !strings.HasPrefix(r.URL.Path, "/api/assets/")
+	var record *repository.Account
+	if accountRequest {
+		// API镜像请求由下方稳定账号锁统一判定冷却，避免先重定向而丢失明确提示。
+		record = repository.AccountByEmail(selected)
+	} else {
+		record = service.AccountByEmail(selected)
+	}
 
 	if onMain {
 		if record == nil {
@@ -461,7 +475,38 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 			panic(v)
 		}
 	}()
-	newProxy.ServeHTTP(w, r.WithContext(ctx))
+	if !accountRequest {
+		newProxy.ServeHTTP(w, r.WithContext(ctx))
+		return
+	}
+	forwarded := false
+	err := service.WithAccountRequest(email, func(current *repository.Account) (requestErr error) {
+		pc.record = current
+		forwarded = true
+		defer func() {
+			// 反代在客户端中断时会抛出 ErrAbortHandler，已观察到的429仍须在解锁前登记。
+			if value := recover(); value != nil {
+				if value == http.ErrAbortHandler {
+					requestErr = pc.upstreamErr
+					return
+				}
+				panic(value)
+			}
+		}()
+		newProxy.ServeHTTP(w, r.WithContext(ctx))
+		return pc.upstreamErr
+	})
+	if err != nil && !forwarded {
+		status := http.StatusTooManyRequests
+		var completion *service.CompletionError
+		if errors.As(err, &completion) && completion.StatusCode >= 400 {
+			status = completion.StatusCode
+		}
+		http.Error(w, err.Error(), status)
+	} else if err != nil && pc.upstreamErr != err {
+		// 已开始透传时不能追加第二份错误响应，持久化异常交由日志定位。
+		slog.Error("[镜像账号冷却] 冷却登记暂未完成", "account_id", record.ID, "err", err)
+	}
 }
 
 func artifactAuth(path string) (string, string, string, bool) {

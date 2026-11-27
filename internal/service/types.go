@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
+	"time"
 
 	"claude2api/internal/repository"
 )
@@ -20,8 +22,9 @@ type ClaudeAccount struct {
 	EmailAddress string `json:"email_address"`
 	Memberships  []struct {
 		Organization struct {
-			UUID             string `json:"uuid"`
-			SubscriptionPlan string `json:"analytics_subscription_plan"`
+			UUID             string   `json:"uuid"`
+			SubscriptionPlan string   `json:"analytics_subscription_plan"`
+			Capabilities     []string `json:"capabilities"`
 			Models           []struct {
 				ID           string   `json:"model"`
 				Name         string   `json:"name"`
@@ -33,18 +36,33 @@ type ClaudeAccount struct {
 	} `json:"memberships"`
 }
 
+// PaidChatPlan 判断套餐名是否为支持的个人付费档位，不推断未核实的名称变体。
+func PaidChatPlan(plan string) bool {
+	switch strings.ToLower(strings.TrimSpace(plan)) {
+	case "claude_pro", "pro", "claude_max", "max", "claude_ultra", "ultra":
+		return true
+	default:
+		return false
+	}
+}
+
+// UserInfo 按返回顺序选择首个付费且具有 chat 能力的组织；无匹配时不开放组织和模型。
 func (account ClaudeAccount) UserInfo() *UserInfo {
 	info := &UserInfo{Email: account.EmailAddress, Models: []repository.AccountModel{}}
-	if len(account.Memberships) == 0 {
-		return info
-	}
-	organization := account.Memberships[0].Organization
-	info.OrgUUID = organization.UUID
-	info.SubscriptionPlan = organization.SubscriptionPlan
-	for _, model := range organization.Models {
-		if !model.Inactive {
-			info.Models = append(info.Models, repository.AccountModel{ID: model.ID, Name: model.Name, Thinking: slices.Contains(model.PaprikaModes, "extended"), ContextWindow: model.HardLimit})
+	for _, membership := range account.Memberships {
+		organization := membership.Organization
+		// API 专用组织也提供模型目录，必须同时核对套餐、chat 能力和组织标识。
+		if strings.TrimSpace(organization.UUID) == "" || !PaidChatPlan(organization.SubscriptionPlan) || !slices.Contains(organization.Capabilities, "chat") {
+			continue
 		}
+		info.OrgUUID = organization.UUID
+		info.SubscriptionPlan = organization.SubscriptionPlan
+		for _, model := range organization.Models {
+			if !model.Inactive {
+				info.Models = append(info.Models, repository.AccountModel{ID: model.ID, Name: model.Name, Thinking: slices.Contains(model.PaprikaModes, "extended"), ContextWindow: model.HardLimit})
+			}
+		}
+		break
 	}
 	return info
 }
@@ -167,6 +185,8 @@ type CompletionError struct {
 	StatusCode        int
 	Err               error
 	RetryAfterSeconds int
+	UpstreamStage     string
+	RetryAt           time.Time
 }
 
 func (e *CompletionError) Error() string { return e.Err.Error() }

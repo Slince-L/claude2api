@@ -29,6 +29,7 @@ type ConversationSession struct {
 	ConversationUUID          string          `json:"conversation_uuid"`
 	ParentUUID                string          `json:"parent_uuid"`
 	CandidateAccountID        uint            `json:"candidate_account_id,omitempty"`
+	CandidateOrgUUID          string          `json:"candidate_org_uuid,omitempty"`
 	CandidateConversationUUID string          `json:"candidate_conversation_uuid,omitempty"`
 	CandidateGeneration       int             `json:"candidate_generation,omitempty"`
 	CandidateReason           string          `json:"candidate_reason,omitempty"`
@@ -60,6 +61,7 @@ type SessionEvent struct {
 	Reason           string    `json:"reason"`
 	FromAccountID    uint      `json:"from_account_id,omitempty"`
 	ToAccountID      uint      `json:"to_account_id,omitempty"`
+	OrgUUID          string    `json:"org_uuid,omitempty"`
 	ConversationUUID string    `json:"conversation_uuid,omitempty"`
 	CreatedAt        time.Time `json:"created_at" gorm:"index"`
 }
@@ -218,7 +220,7 @@ func PurgeSessionPayload(id uint) error {
 			"state": "expired", "history": nil, "pending_history": nil, "last_assistant": nil, "last_response": nil,
 			"last_fingerprint": "", "pending_fingerprint": "",
 			"candidate_account_id": 0, "candidate_conversation_uuid": "", "candidate_generation": 0,
-			"candidate_reason": "", "candidate_ready": false,
+			"candidate_reason": "", "candidate_ready": false, "candidate_org_uuid": "",
 		})
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
@@ -269,7 +271,7 @@ func ListSessionVersions(sessionID uint) ([]SessionVersion, error) {
 // ListDiscardedSessionChats 从候选放弃事件读取待清理网页 chat，不额外建立一套绑定版本。
 func ListDiscardedSessionChats(sessionID uint) ([]SessionVersion, error) {
 	var events []SessionEvent
-	err := db.Select("generation", "to_account_id", "conversation_uuid", "created_at").Where("session_id = ? AND kind = ? AND to_account_id <> 0 AND conversation_uuid <> ?", sessionID, "candidate_discarded", "").Order("id ASC").Find(&events).Error
+	err := db.Select("generation", "to_account_id", "org_uuid", "conversation_uuid", "created_at").Where("session_id = ? AND kind = ? AND to_account_id <> 0 AND conversation_uuid <> ?", sessionID, "candidate_discarded", "").Order("id ASC").Find(&events).Error
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +283,7 @@ func ListDiscardedSessionChats(sessionID uint) ([]SessionVersion, error) {
 			continue
 		}
 		seen[identity] = true
-		result = append(result, SessionVersion{SessionID: sessionID, Generation: event.Generation, AccountID: event.ToAccountID, ConversationUUID: event.ConversationUUID, CreatedAt: event.CreatedAt})
+		result = append(result, SessionVersion{SessionID: sessionID, Generation: event.Generation, AccountID: event.ToAccountID, OrgUUID: event.OrgUUID, ConversationUUID: event.ConversationUUID, CreatedAt: event.CreatedAt})
 	}
 	return result, nil
 }

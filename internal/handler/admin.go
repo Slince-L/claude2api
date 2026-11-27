@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"claude2api/internal/config"
 	"claude2api/internal/middleware"
@@ -115,24 +114,20 @@ func importAccounts(items []string) <-chan importResult {
 			wg.Go(func() {
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				client := service.NewClaudeAI(key, config.Get().Proxy, key)
-				info, err := client.GetUserInfo()
-				if err != nil || info == nil || info.Email == "" {
+				account, err := service.ImportAccount(key)
+				if err != nil || account == nil {
 					slog.Warn("[导入] 查询账号信息失败", "err", err)
 					message := "查询账号信息失败"
+					if err != nil {
+						message = err.Error()
+					}
 					if err != nil && strings.Contains(err.Error(), "account_session_invalid") {
 						message = "sessionKey 已失效或格式错误"
 					}
 					results <- importResult{err: message}
 					return
 				}
-				now := time.Now().UTC()
-				if err := repository.UpsertAccount(&repository.Account{Email: info.Email, OrgUUID: info.OrgUUID, Cookies: map[string]string{"sessionKey": key}, Status: "active", SubscriptionPlan: info.SubscriptionPlan, Models: info.Models, ModelsUpdatedAt: &now}); err != nil {
-					slog.Warn("[导入] 保存账号失败", "email", info.Email, "err", err)
-					results <- importResult{email: info.Email, err: "保存账号失败"}
-					return
-				}
-				results <- importResult{email: info.Email}
+				results <- importResult{email: account.Email}
 			})
 		}
 		wg.Wait()

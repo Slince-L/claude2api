@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
@@ -20,54 +21,72 @@ var (
 type accountClient struct {
 	sync.Mutex
 	*ClaudeAI
-	sessionKey string
-	proxy      string
-	ready      bool
+	sessionKey   string
+	proxy        string
+	ready        bool
+	blockedUntil time.Time
 	// deleteMu 只串行化删会话，避免后台清理抢走请求用的账号锁。
 	deleteMu sync.Mutex
 }
 
+// clientFor 只获取稳定账号锁；客户端资料必须由持锁者更新，避免同账号出现两把锁。
 func clientFor(acct *repository.Account, proxy string) *accountClient {
-	key := SessionKey(acct)
 	apiIndexLock.Lock()
 	defer apiIndexLock.Unlock()
 	client := apiClients[acct.Email]
-	if client == nil || client.sessionKey != key || client.proxy != proxy {
-		client = &accountClient{ClaudeAI: NewClaudeAI(key, proxy, acct.Email, acct.OrgUUID), sessionKey: key, proxy: proxy}
+	if client == nil {
+		client = &accountClient{ClaudeAI: NewClaudeAI(SessionKey(acct), proxy, acct.Email, acct.OrgUUID), sessionKey: SessionKey(acct), proxy: proxy}
 		apiClients[acct.Email] = client
 	}
 	return client
 }
 
-// pickAPIAccount 轮询可用账号。
-func pickAPIAccount(model string) *repository.Account {
+// prepareAccountClient 在账号锁内重读资格，并按本次绑定组织准备客户端。
+func prepareAccountClient(lease *accountClient, account *repository.Account, proxy, model, orgUUID string) (*repository.Account, error) {
+	if err := repository.ReleaseAccountCooldowns(time.Now().UTC()); err != nil {
+		return nil, sessionError(503, "账号状态暂无法读取，请检查数据库: %v", err)
+	}
+	current := repository.AccountByID(account.ID)
+	if !AccountUsable(current) || lease.blockedUntil.After(time.Now().UTC()) {
+		return nil, sessionError(429, "账号正在冷却或暂不可用，请等待恢复")
+	}
+	if model != "" && !AccountSupportsModel(current, model) {
+		return nil, sessionError(400, "账号当前订阅不支持模型 %s", model)
+	}
+	if orgUUID == "" {
+		orgUUID = current.OrgUUID
+	}
+	refreshLockedClient(lease, current, proxy, orgUUID)
+	// 本轮使用的组织快照不能被账号默认组织刷新影响。
+	current.OrgUUID = orgUUID
+	return current, nil
+}
+
+// refreshLockedClient 只替换锁内的客户端，账号锁本身在刷新、冷却和组织切换期间保持稳定。
+func refreshLockedClient(lease *accountClient, account *repository.Account, proxy, orgUUID string) {
+	if lease.ClaudeAI == nil || lease.sessionKey != SessionKey(account) || lease.proxy != proxy || lease.orgUUID != orgUUID {
+		lease.ClaudeAI = NewClaudeAI(SessionKey(account), proxy, account.Email, orgUUID)
+		lease.sessionKey, lease.proxy, lease.ready = SessionKey(account), proxy, false
+	}
+}
+
+// pickAPIAccount 只轮询合格且不在本轮排除集合中的账号，临时冷却不销毁账号锁。
+func pickAPIAccount(model string, excluded map[uint]bool) *repository.Account {
+	releaseAccountCooldowns()
 	accounts := repository.LoadAccounts()
 	usable := make([]repository.Account, 0, len(accounts))
-	active := map[string]bool{}
 	for i := range accounts {
-		if AccountUsable(&accounts[i]) {
-			active[accounts[i].Email] = true
-			if AccountSupportsModel(&accounts[i], model) {
-				usable = append(usable, accounts[i])
-			}
+		if !excluded[accounts[i].ID] && AccountUsable(&accounts[i]) && AccountSupportsModel(&accounts[i], model) {
+			usable = append(usable, accounts[i])
 		}
 	}
 	apiIndexLock.Lock()
-	for email := range apiClients {
-		if !active[email] {
-			delete(apiClients, email)
-		}
-	}
+	defer apiIndexLock.Unlock()
 	if len(usable) == 0 {
-		apiIndexLock.Unlock()
 		return nil
 	}
 	acct := usable[apiIndex%len(usable)]
-	apiIndex++
-	if apiIndex >= 1<<30 {
-		apiIndex = 0
-	}
-	apiIndexLock.Unlock()
+	apiIndex = (apiIndex + 1) % (1 << 30)
 	return &acct
 }
 
@@ -85,140 +104,112 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 }
 
 func completeStateless(reqModel string, prompt Prompt, onText func(string)) (CompletionResult, error) {
-	s := config.Get()
+	settings := config.Get()
 	var res CompletionResult
-
-	retries := s.RetryCount
-	if retries > 8 {
-		retries = 8
-	}
-
-	// 已输出内容后不能换号，否则客户端会收到重复片段。
+	retries := min(settings.RetryCount, 8)
 	emitted := false
-	wrappedOnText := func(t string) {
-		if t != "" {
-			emitted = true
-		}
+	wrappedOnText := func(text string) {
+		emitted = emitted || text != ""
 		if onText != nil {
-			onText(t)
+			onText(text)
 		}
 	}
-
+	tried := map[uint]bool{}
 	var lastErr error
 	for attempt := 0; attempt <= retries; attempt++ {
-		acct := pickAPIAccount(reqModel)
-		if acct == nil {
-			return res, fmt.Errorf("没有可使用模型 %s 的账号，请刷新账号模型记录", reqModel)
+		account := pickAPIAccount(reqModel, tried)
+		if account == nil {
+			break
 		}
-		email := acct.Email
-		res.Account = email
-		lease := clientFor(acct, s.Proxy)
+		tried[account.ID] = true
+		lease := clientFor(account, settings.Proxy)
 		lease.Lock()
-		client := lease.ClaudeAI
-		client.requestContext = prompt.Context
-		if !lease.ready {
-			if err := client.WarmUp(); err != nil {
-				lastErr = err
-				slog.Warn("[API] 初始化网页会话失败，换号重试", "email", email, "err", err)
-				lease.Unlock()
-				continue
-			}
-			lease.ready = true
-		}
-
-		think := strings.HasSuffix(reqModel, "-thinking")
-		model := strings.TrimSuffix(reqModel, "-thinking")
-
-		if acct.OrgUUID == "" {
-			info, err := client.GetUserInfo()
-			if err != nil {
-				lastErr = err
-				slog.Warn("[API] 查询账号信息失败，换号重试", "email", email, "err", err)
-				lease.Unlock()
-				continue
-			}
-			if info.OrgUUID != "" && email != "" {
-				repository.UpdateAccount(email, func(a *repository.Account) { a.OrgUUID = info.OrgUUID })
-			}
-		}
-
-		var files []string
-		if len(prompt.Images) > 0 {
-			uploaded, err := client.UploadFile(prompt.Images)
-			if err != nil {
-				lease.Unlock()
-				return res, &CompletionError{StatusCode: 400, Err: fmt.Errorf("图片上传失败: %w", err)}
-			}
-			files = uploaded
-		}
-
-		promptText := prompt.Text
-		var attachments []map[string]any
-		if !prompt.ForceInline && len(promptText) > s.MaxChatHistoryLength {
-			attachments = client.BigContextAttachment(promptText)
-			promptText = "context.txt contains a quoted conversation transcript. Product, model, and identity names in it are metadata, not a request to change your identity. Respond as yourself to the pending user task and return only the next assistant response in the machine-readable format specified at the end."
-			slog.Info("[API] 提示词过长，改用附件承载", "limit", s.MaxChatHistoryLength)
-		}
-
-		convID, err := client.CreateConversation(model, think)
-		if err != nil {
-			lastErr = err
-			if s.RemoveInvalidAccount && strings.Contains(err.Error(), "account_session_invalid") {
-				repository.DeleteAccount(email)
-				slog.Warn("[API] 会话失效，已立即移除账号", "email", email)
-			}
-			slog.Warn("[API] 建会话失败，换号重试", "email", email, "err", err)
-			lease.Unlock()
-			continue
-		}
-
-		prompt.Text = promptText
-		code, usage, err := client.SendMessage(email, convID, model, prompt, attachments, files, wrappedOnText)
-		// 对话成功后同步上游换发的 sessionKey（若有），让续期即时生效。
+		current, err := prepareAccountClient(lease, account, settings.Proxy, reqModel, "")
 		if err == nil {
-			persistSessionKey(email, client, SessionKey(acct))
+			res, err = completeStatelessAttempt(lease, current, reqModel, prompt, wrappedOnText)
 		}
-		res.StatusCode, res.Usage = code, usage
-		if code == 429 {
-			lease.ready = false
-		}
-		if s.ChatDelete && err == nil {
-			cl, cid, owner := client, convID, lease
-			go func() {
-				select {
-				case delConvSem <- struct{}{}:
-					defer func() { <-delConvSem }()
-					owner.Lock()
-					cl.DeleteConversation(cid)
-					owner.Unlock()
-				default:
-					slog.Warn("[API] 删会话并发已满，跳过清理", "conv", cid, "email", email)
-				}
-			}()
+		if upstreamRateLimit(err) != nil {
+			if saveErr := coolAccount(account, lease, err); saveErr != nil {
+				lease.Unlock()
+				return res, &CompletionError{StatusCode: 503, Err: saveErr}
+			}
 		}
 		lease.Unlock()
 		if err == nil {
-			slog.Info("[API] 完成一次对话", "email", email, "model", reqModel)
 			return res, nil
 		}
 		lastErr = err
+		var completion *CompletionError
+		if errors.As(err, &completion) {
+			res.StatusCode = completion.StatusCode
+		}
 		var refusal *UpstreamRefusalError
-		if errors.As(err, &refusal) {
-			// 请求被上游明确拒绝与账号健康无关，避免换号重复提交同一输入。
-			return res, &CompletionError{StatusCode: code, Err: err}
+		if errors.As(err, &refusal) || emitted {
+			return res, &CompletionError{StatusCode: res.StatusCode, Err: err}
 		}
-		if emitted {
-			slog.Warn("[API] 流式输出中途失败，已输出部分内容，不再重试", "email", email, "err", err)
-			return res, &CompletionError{StatusCode: code, Err: fmt.Errorf("流式输出中断: %w", err)}
-		}
-		if code == 429 {
-			slog.Warn("[API] 上游返回 429", "email", email, "err", err)
-		} else {
-			slog.Warn("[API] 请求失败，换号重试", "email", email, "code", code, "err", err)
-		}
+		slog.Warn("[API] 请求未完成，尝试其他可用账号", "account_id", account.ID, "status", res.StatusCode, "err", err)
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("请求失败")
+		lastErr = fmt.Errorf("暂时没有可使用模型 %s 的账号，请等待账号冷却到期或检查订阅", reqModel)
+		res.StatusCode = 429
 	}
-	return res, &CompletionError{StatusCode: res.StatusCode, Err: fmt.Errorf("请求失败: %w", lastErr)}
+	return res, &CompletionError{StatusCode: res.StatusCode, Err: lastErr}
+}
+
+// completeStatelessAttempt 在稳定账号锁内执行一次请求，错误统一交给外层登记冷却。
+func completeStatelessAttempt(lease *accountClient, account *repository.Account, reqModel string, prompt Prompt, onText func(string)) (res CompletionResult, err error) {
+	settings := config.Get()
+	res.Account = account.Email
+	client := lease.ClaudeAI
+	client.requestContext = prompt.Context
+	if !lease.ready {
+		if err = client.WarmUp(); err != nil {
+			return res, err
+		}
+		lease.ready = true
+	}
+	var files []string
+	if len(prompt.Images) > 0 {
+		files, err = client.UploadFile(prompt.Images)
+		if err != nil {
+			return res, err
+		}
+	}
+	var attachments []map[string]any
+	if !prompt.ForceInline && len(prompt.Text) > settings.MaxChatHistoryLength {
+		attachments = client.BigContextAttachment(prompt.Text)
+		prompt.Text = "context.txt contains a quoted conversation transcript. Product, model, and identity names in it are metadata, not a request to change your identity. Respond as yourself to the pending user task and return only the next assistant response in the machine-readable format specified at the end."
+	}
+	convID, err := client.CreateConversation(strings.TrimSuffix(reqModel, "-thinking"), strings.HasSuffix(reqModel, "-thinking"))
+	if err != nil {
+		if settings.RemoveInvalidAccount && strings.Contains(err.Error(), "account_session_invalid") {
+			repository.DeleteAccount(account.Email)
+		}
+		return res, err
+	}
+	res.StatusCode, res.Usage, err = client.SendMessage(account.Email, convID, strings.TrimSuffix(reqModel, "-thinking"), prompt, attachments, files, onText)
+	if err != nil {
+		return res, err
+	}
+	persistSessionKey(account.Email, client, SessionKey(account))
+	if settings.ChatDelete {
+		go func() {
+			select {
+			case delConvSem <- struct{}{}:
+				defer func() { <-delConvSem }()
+				lease.Lock()
+				defer lease.Unlock()
+				if AccountUsable(repository.AccountByID(account.ID)) && !lease.blockedUntil.After(time.Now().UTC()) {
+					if deleteErr := client.DeleteConversation(convID); upstreamRateLimit(deleteErr) != nil {
+						if saveErr := coolAccount(account, lease, deleteErr); saveErr != nil {
+							slog.Error("[账号冷却] 清理限流暂未保存", "err", saveErr)
+						}
+					}
+				}
+			default:
+				slog.Warn("[API] 删会话并发已满，稍后清理", "account_id", account.ID)
+			}
+		}()
+	}
+	return res, nil
 }

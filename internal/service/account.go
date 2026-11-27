@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -37,11 +38,13 @@ func SessionKey(account *repository.Account) string {
 }
 
 func AccountUsable(account *repository.Account) bool {
-	return SessionKey(account) != "" && !account.Disabled && account.Status != "expired" &&
+	return SessionKey(account) != "" && !account.Disabled && account.Status != "expired" && account.Status != "rate_limited" &&
+		account.OrgUUID != "" && PaidChatPlan(account.SubscriptionPlan) &&
 		(account.CooldownUntil == nil || !account.CooldownUntil.After(time.Now().UTC()))
 }
 
 func AccountByEmail(email string) *repository.Account {
+	releaseAccountCooldowns()
 	account := repository.AccountByEmail(email)
 	if !AccountUsable(account) {
 		return nil
@@ -75,6 +78,7 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 
 // PublicAccounts 返回前端账号列表。
 func PublicAccounts() []PublicAccount {
+	releaseAccountCooldowns()
 	src := repository.LoadAccounts()
 	out := make([]PublicAccount, 0, len(src))
 	for i := range src {
@@ -84,11 +88,13 @@ func PublicAccounts() []PublicAccount {
 }
 
 func StartAccountStatusMonitor() {
+	normalizeAccountCooldowns()
 	go func() {
 		last := time.Now()
 		// 分段休眠：后台改巡检间隔后能在 30 秒内生效，而不是等满上一轮。
 		for {
 			time.Sleep(30 * time.Second)
+			releaseAccountCooldowns()
 			interval := time.Duration(config.Get().StatusCheckIntervalSeconds) * time.Second
 			if time.Since(last) < interval {
 				continue
@@ -119,19 +125,44 @@ func persistSessionKey(email string, client *ClaudeAI, initialKey string) {
 }
 
 func RefreshAccount(email string) (*repository.Account, bool) {
+	releaseAccountCooldowns()
 	account := repository.AccountByEmail(email)
+	if account == nil {
+		return nil, false
+	}
+	lease := clientFor(account, config.Get().Proxy)
+	lease.Lock()
+	defer lease.Unlock()
+	// 与生成共用账号锁，刷新不能覆盖刚收到的429或被替换的登录资料。
+	account = repository.AccountByID(account.ID)
 	sessionKey := SessionKey(account)
 	if sessionKey == "" {
 		return nil, false
 	}
 
-	client := NewClaudeAI(sessionKey, config.Get().Proxy, email)
+	refreshLockedClient(lease, account, config.Get().Proxy, account.OrgUUID)
+	client := lease.ClaudeAI
+	client.requestContext = nil
 	info, err := client.GetUserInfo()
 	persistSessionKey(account.Email, client, sessionKey)
 	if repository.AccountByEmail(account.Email) == nil {
 		return nil, false
 	}
 	if err != nil || info == nil || info.Email == "" {
+		if upstreamRateLimit(err) != nil {
+			if saveErr := coolAccount(account, lease, err); saveErr != nil {
+				slog.Error("[账号刷新] 冷却保存暂未完成", "err", saveErr)
+			}
+			return repository.AccountByEmail(account.Email), false
+		}
+		if errors.Is(err, errNoChatSubscription) {
+			repository.UpdateAccount(account.Email, func(a *repository.Account) {
+				a.OrgUUID, a.SubscriptionPlan, a.Models = "", "", nil
+				// 撤销组织资格，但保留原冷却截止时间，重新导入也不能提前使用。
+				a.Status, a.LastError = "error", err.Error()
+			})
+			return repository.AccountByEmail(account.Email), false
+		}
 		if err != nil && strings.Contains(err.Error(), "account_session_invalid") {
 			if config.Get().RemoveInvalidAccount {
 				repository.DeleteAccount(account.Email)
@@ -140,12 +171,15 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 			}
 			repository.UpdateAccount(account.Email, func(a *repository.Account) {
 				a.Status, a.LastError = "expired", "登录已失效，请重新导入 sessionKey"
-				a.CooldownUntil = nil
 				a.Failures++
 			})
 			return repository.AccountByEmail(account.Email), false
 		}
 		repository.UpdateAccount(account.Email, func(a *repository.Account) {
+			// 登录查询暂时失败不能把额度冷却缩短为30秒。
+			if a.Status == "rate_limited" || (a.CooldownUntil != nil && a.CooldownUntil.After(time.Now().UTC())) {
+				return
+			}
 			a.Status, a.LastError = "error", "账号查询暂未完成，请稍后重试"
 			until := time.Now().UTC().Add(30 * time.Second)
 			a.CooldownUntil = &until
@@ -162,8 +196,7 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 			a.Status = "active"
 			a.LastError, a.Failures = "", 0
 		}
-		// 手工验证登录成功不代表限流窗口已经恢复，保留仍有效的冷却。
-		if a.CooldownUntil != nil && !a.CooldownUntil.After(time.Now().UTC()) {
+		if a.Status != "rate_limited" && a.CooldownUntil != nil && !a.CooldownUntil.After(time.Now().UTC()) {
 			a.CooldownUntil = nil
 		}
 		a.SubscriptionPlan = info.SubscriptionPlan
@@ -173,16 +206,13 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 	return repository.AccountByEmail(info.Email), false
 }
 
-// AccountModels 按套餐筛选目录；Free 仅开放 Sonnet 和 Haiku。
+// AccountModels 只开放已识别的付费网页订阅目录。
 func AccountModels(account *repository.Account) []repository.AccountModel {
 	models := []repository.AccountModel{}
-	if account.SubscriptionPlan == "" {
+	if account == nil || !PaidChatPlan(account.SubscriptionPlan) {
 		return models
 	}
 	for _, model := range account.Models {
-		if account.SubscriptionPlan == "claude_free" && !strings.HasPrefix(model.ID, "claude-sonnet-") && !strings.HasPrefix(model.ID, "claude-haiku-") {
-			continue
-		}
 		models = append(models, model)
 	}
 	return models

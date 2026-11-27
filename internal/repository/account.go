@@ -80,6 +80,12 @@ func AccountByID(id uint) *Account {
 
 // UpsertAccount 写入或更新账号。
 func UpsertAccount(a *Account) error {
+	accountMu.Lock()
+	defer accountMu.Unlock()
+	// 重导入只替换登录和组织资料，不能覆盖并发生成写入的限流状态。
+	if current := AccountByEmail(a.Email); current != nil && current.Status == "rate_limited" {
+		a.Status = current.Status
+	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "email"}},
 		DoUpdates: clause.AssignmentColumns([]string{"org_uuid", "cookies", "status", "subscription_plan", "updated_at", "models", "models_updated_at"}),
@@ -88,6 +94,14 @@ func UpsertAccount(a *Account) error {
 
 // accountMu 串行化「读-改-写」的账号更新，避免刷新、巡检和额度回写互相覆盖。
 var accountMu sync.Mutex
+
+// ReleaseAccountCooldowns 原子释放到期限流，不覆盖暂停、失效或新延长的冷却。
+func ReleaseAccountCooldowns(now time.Time) error {
+	accountMu.Lock()
+	defer accountMu.Unlock()
+	return db.Model(&Account{}).Where("status = ? AND disabled = ? AND cooldown_until IS NOT NULL AND cooldown_until <= ?", "rate_limited", false, now).
+		Updates(map[string]any{"status": "active", "cooldown_until": nil, "last_error": "", "failures": 0}).Error
+}
 
 // UpdateAccount 修改指定账号。
 func UpdateAccount(email string, mutate func(*Account)) bool {
@@ -111,6 +125,8 @@ func UpdateAccountUsage(email string, usage *AccountUsage, capturedAt time.Time)
 
 // DeleteAccount 删除账号。
 func DeleteAccount(email string) int {
+	accountMu.Lock()
+	defer accountMu.Unlock()
 	res := db.Where("email = ?", email).Delete(&Account{})
 	if res.Error != nil {
 		return 0
@@ -120,6 +136,8 @@ func DeleteAccount(email string) int {
 
 // DeleteAccountsByStatus 按状态删除账号。
 func DeleteAccountsByStatus(statuses []string) []string {
+	accountMu.Lock()
+	defer accountMu.Unlock()
 	removed := make([]string, 0)
 	for _, a := range LoadAccounts() {
 		for _, s := range statuses {

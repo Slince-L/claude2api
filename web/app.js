@@ -201,6 +201,7 @@ function confirmDialog(body, { title = "确认操作", okText = "确认删除" }
 function statusOf(a) {
   if (a.disabled) return "paused";
   if (a.status === "expired") return "expired";
+  if (a.status === "rate_limited") return "cooldown";
   if (a.cooldown_until && new Date(a.cooldown_until).getTime() > Date.now()) return "cooldown";
   return a.status || "unknown";
 }
