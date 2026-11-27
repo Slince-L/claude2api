@@ -250,14 +250,14 @@
         </section>
         <section class="page hidden sessions-page" id="page-sessions">
           <header class="page-head">
-            <div><h2>会话管理</h2><p class="page-desc">查看网页会话绑定、恢复状态和账号迁移记录</p></div>
+            <div><h2>会话管理</h2><p class="page-desc">查看固定账号、网页chat和恢复记录；同一chat内的消息分支不增加绑定代数</p></div>
             <div class="stats" id="sessions-stats" aria-live="polite"></div>
           </header>
           <div class="toolbar session-toolbar">
             <button id="btn-sessions-refresh" class="btn">刷新</button>
             <select id="session-state-filter" aria-label="按会话状态筛选">
               <option value="all">全部状态</option><option value="active">进行中</option><option value="pending">处理中</option>
-              <option value="needs_rebuild">待重建</option><option value="uncertain">待恢复</option>
+              <option value="needs_rebuild">待核对</option><option value="uncertain">待恢复</option>
               <option value="closed">已结束</option><option value="expired">已到期</option>
             </select>
             <input id="session-search" type="search" class="search-inp" placeholder="搜索用户、session、模型或账号" aria-label="搜索会话" />
@@ -266,7 +266,7 @@
           <p id="session-mode-status" class="session-mode-status" role="status"></p>
           <div class="table-area">
             <table class="acc-table session-table">
-              <thead><tr><th>用户范围</th><th>客户端会话</th><th>模型</th><th>网页账号</th><th>状态 / 版本</th><th>最近使用</th><th>操作</th></tr></thead>
+              <thead><tr><th>用户范围</th><th>客户端会话</th><th>模型</th><th>网页账号 / chat</th><th>状态 / 绑定代数</th><th>最近使用</th><th>操作</th></tr></thead>
               <tbody id="sessions-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
             </table>
           </div>
@@ -605,7 +605,7 @@
 
             <div class="settings-section">
               <div class="block-title">持续会话</div>
-              <p class="block-desc">可信用户与 session 标识齐全时复用网页会话；缺少标识仍按独立请求处理。绑定不会被“用完自动删会话”设置立即删除。</p>
+              <p class="block-desc">有session标识时固定网页会话：优先按可信用户隔离，其余按接入Key隔离。按Key绑定无法区分该Key后的真实ikun用户；缺少session标识时独立处理。绑定不会被“用完自动删会话”设置立即删除。</p>
               <div class="settings-grid">
                 <label class="field">启用会话绑定<select id="cfg-session_enabled" aria-label="启用会话绑定"><option value="false">暂不启用</option><option value="true">启用</option></select></label>
                 <label class="field">空闲保留（小时）<input id="cfg-session_retention_hours" type="number" min="1" class="inp" placeholder="168（7 天）" /></label>

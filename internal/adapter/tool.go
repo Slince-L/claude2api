@@ -17,7 +17,8 @@ type ToolCall struct {
 }
 
 func buildToolPrompt(messages []Message, tools []map[string]any, parallel bool) service.Prompt {
-	parts := []string{FormatTaggedPrompt(tools, parallel)}
+	// 持续网页会话会保留旧目录，本轮目录必须明确替换先前可用工具，不能累加。
+	parts := []string{FormatTaggedPrompt(tools, parallel) + "\nThe tool list above is the complete set available for this turn and replaces every earlier tool list. Call only tools declared in this current list."}
 	for _, message := range messages {
 		switch message.Role {
 		case "system":
@@ -189,16 +190,44 @@ func argsJSON(args map[string]any) string {
 
 // runTaggedStream 消费 Runner 的文本回调，逐分片喂给标签流式解析器，
 // 把中间事件交给 onEvent 处理。返回 completion 结果与错误。
-func runTaggedStream(endpoint, model string, prompt service.Prompt, onEvent func(TaggedStreamEvent)) (string, repository.TextUsage, error) {
-	return runTaggedOutput(endpoint, model, true, prompt, onEvent)
+func runTaggedStream(endpoint, model string, prompt service.Prompt, onEvent func(TaggedStreamEvent), delivery ...func() json.RawMessage) (string, repository.TextUsage, error) {
+	return runTaggedOutput(endpoint, model, true, prompt, onEvent, delivery...)
 }
 
-func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prompt, onEvent func(TaggedStreamEvent)) (string, repository.TextUsage, error) {
+func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prompt, onEvent func(TaggedStreamEvent), delivery ...func() json.RawMessage) (string, repository.TextUsage, error) {
 	parser := NewTaggedStreamParser()
 	start := time.Now()
 	firstTokenMs := int64(0)
 	firstSeen := false
 	var output strings.Builder
+	var eventErr error
+	allowedTools := map[string]bool{}
+	if endpoint == "messages" {
+		var request struct {
+			Tools json.RawMessage `json:"tools"`
+		}
+		_ = json.Unmarshal(prompt.RawRequest, &request)
+		for _, tool := range parseTools(request.Tools) {
+			fn := tool
+			if nested, ok := tool["function"].(map[string]any); ok {
+				fn = nested
+			}
+			if name, ok := fn["name"].(string); ok {
+				allowedTools[name] = true
+			}
+		}
+	}
+	emitEvent := func(ev TaggedStreamEvent) {
+		if eventErr != nil {
+			return
+		}
+		if endpoint == "messages" && ev.Type == EventToolCall && !allowedTools[ev.Name] {
+			// 网页中仍可能记得旧工具，绝不能让客户端执行本轮没有声明的调用。
+			eventErr = fmt.Errorf("上游返回了本轮未声明的工具 %q，请检查当前工具配置后重试", ev.Name)
+			return
+		}
+		onEvent(ev)
+	}
 	if endpoint == "messages" {
 		prompt.RecoveryInstruction = "Complete the pending latest user request in this conversation now. Your previous turn contained no final answer or external tool call. Return exactly one terminal block: <tool_calls>[{\"name\":\"declared tool name\",\"arguments\":{}}]</tool_calls> when an external tool is needed, or <final_answer>the answer</final_answer>. Never output <think>, internal reasoning, a plan to answer later, or fabricated tool results. Use only the external tools declared earlier."
 		prompt.OutputValid = func(raw string) bool {
@@ -207,7 +236,7 @@ func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prom
 		}
 		prompt.ResetOutput = func() {
 			if parser.openBlock != "" {
-				onEvent(TaggedStreamEvent{Type: EventBlockEnd, BlockType: parser.openBlock})
+				emitEvent(TaggedStreamEvent{Type: EventBlockEnd, BlockType: parser.openBlock})
 			}
 			output.Reset()
 			parser = NewTaggedStreamParser()
@@ -225,7 +254,7 @@ func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prom
 			return
 		}
 		for _, ev := range events {
-			onEvent(ev)
+			emitEvent(ev)
 		}
 	})
 	raw := output.String()
@@ -233,8 +262,11 @@ func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prom
 		var events []TaggedStreamEvent
 		events, err = parser.Finish()
 		for _, ev := range events {
-			onEvent(ev)
+			emitEvent(ev)
 		}
+	}
+	if err == nil {
+		err = eventErr
 	}
 	if endpoint == "messages" && err == nil {
 		parsed := parseMessagesToolOutput(raw)
@@ -242,7 +274,7 @@ func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prom
 			err = fmt.Errorf("模型本轮没有返回正文，请重试")
 		}
 	}
-	usage, finishErr := logCompletion(endpoint, model, streaming, prompt, raw, res, err, start, firstTokenMs)
+	usage, finishErr := logCompletion(endpoint, model, streaming, prompt, raw, res, err, start, firstTokenMs, delivery...)
 	if err == nil {
 		err = finishErr
 	}

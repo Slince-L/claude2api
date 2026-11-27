@@ -76,7 +76,12 @@ func cleanupSessions() error {
 			continue
 		}
 		versions, _ := repository.ListSessionVersions(current.ID)
+		discarded, _ := repository.ListDiscardedSessionChats(current.ID)
+		versions = append(versions, discarded...)
 		versions = append(versions, repository.SessionVersion{AccountID: current.AccountID, ConversationUUID: current.ConversationUUID, OrgUUID: current.OrgUUID})
+		if current.CandidateConversationUUID != "" {
+			versions = append(versions, repository.SessionVersion{AccountID: current.CandidateAccountID, ConversationUUID: current.CandidateConversationUUID})
+		}
 		for _, version := range versions {
 			for _, account := range repository.LoadAccounts() {
 				if account.ID != version.AccountID || version.ConversationUUID == "" || SessionKey(&account) == "" || account.Status == "expired" {

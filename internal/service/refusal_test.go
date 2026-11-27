@@ -102,8 +102,12 @@ func TestRefusalStopsAccountRetries(t *testing.T) {
 					writeRefusalFixture(w)
 				case strings.HasSuffix(r.URL.Path, "/chat_conversations"):
 					conversations++
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
 					w.Header().Set("Content-Type", "application/json")
-					fmt.Fprint(w, `{"uuid":"conversation-1"}`)
+					_ = json.NewEncoder(w).Encode(map[string]any{"uuid": body["uuid"]})
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/chat_conversations/"):
+					http.NotFound(w, r)
 				default:
 					t.Errorf("意外上游请求：%s", r.URL.Path)
 					http.NotFound(w, r)
@@ -144,8 +148,8 @@ func TestRefusalStopsAccountRetries(t *testing.T) {
 			}
 			if withSession {
 				session, err := repository.FindSession("fixture", "user-1", "session-1")
-				if err != nil || session == nil || session.State != "uncertain" || session.ConversationUUID != "conversation-1" {
-					t.Fatalf("拒绝应保留会话诊断信息：session=%+v err=%v", session, err)
+				if err != nil || session == nil || session.State != "uncertain" || session.ConversationUUID != "" || session.AccountID != 0 || session.CandidateConversationUUID == "" || session.CandidateAccountID == 0 {
+					t.Fatalf("拒绝应保留候选诊断信息，客户端成功交付前不能提交绑定：session=%+v err=%v", session, err)
 				}
 			}
 		})

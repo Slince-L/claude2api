@@ -14,33 +14,38 @@ var ErrSessionVersionConflict = errors.New("会话版本已经变化，请重新
 
 // ConversationSession 保存逻辑会话的当前绑定和恢复资料；正文不会通过管理列表输出。
 type ConversationSession struct {
-	ID                 uint            `json:"id" gorm:"primaryKey"`
-	Scope              string          `json:"scope" gorm:"uniqueIndex:idx_session_identity;not null"`
-	UserID             string          `json:"user_id" gorm:"uniqueIndex:idx_session_identity;not null"`
-	LastAPIKeyID       string          `json:"last_api_key_id,omitempty"`
-	ClientSessionID    string          `json:"client_session_id" gorm:"uniqueIndex:idx_session_identity;not null"`
-	Generation         int             `json:"generation" gorm:"not null;default:1"`
-	Version            uint64          `json:"version" gorm:"not null;default:1"`
-	Model              string          `json:"model"`
-	ConfigHash         string          `json:"config_hash"`
-	AccountID          uint            `json:"account_id" gorm:"index"`
-	AccountEmail       string          `json:"account_email"`
-	OrgUUID            string          `json:"org_uuid"`
-	ConversationUUID   string          `json:"conversation_uuid"`
-	ParentUUID         string          `json:"parent_uuid"`
-	History            json.RawMessage `json:"-" gorm:"type:text"`
-	PendingHistory     json.RawMessage `json:"-" gorm:"type:text"`
-	LastAssistant      json.RawMessage `json:"-" gorm:"type:text"`
-	LastResponse       json.RawMessage `json:"-" gorm:"type:text"`
-	LastFingerprint    string          `json:"-"`
-	PendingFingerprint string          `json:"-"`
-	State              string          `json:"state" gorm:"index;not null;default:active"`
-	LastError          string          `json:"last_error,omitempty"`
-	MigrationCount     int             `json:"migration_count" gorm:"not null;default:0"`
-	LastUsedAt         time.Time       `json:"last_used_at" gorm:"index"`
-	ExpiresAt          time.Time       `json:"expires_at" gorm:"index"`
-	CreatedAt          time.Time       `json:"created_at"`
-	UpdatedAt          time.Time       `json:"updated_at"`
+	ID                        uint            `json:"id" gorm:"primaryKey"`
+	Scope                     string          `json:"scope" gorm:"uniqueIndex:idx_session_identity;not null"`
+	UserID                    string          `json:"user_id" gorm:"uniqueIndex:idx_session_identity;not null"`
+	LastAPIKeyID              string          `json:"last_api_key_id,omitempty"`
+	ClientSessionID           string          `json:"client_session_id" gorm:"uniqueIndex:idx_session_identity;not null"`
+	Generation                int             `json:"generation" gorm:"not null;default:1"`
+	Version                   uint64          `json:"version" gorm:"not null;default:1"`
+	Model                     string          `json:"model"`
+	ConfigHash                string          `json:"config_hash"`
+	AccountID                 uint            `json:"account_id" gorm:"index"`
+	AccountEmail              string          `json:"account_email"`
+	OrgUUID                   string          `json:"org_uuid"`
+	ConversationUUID          string          `json:"conversation_uuid"`
+	ParentUUID                string          `json:"parent_uuid"`
+	CandidateAccountID        uint            `json:"candidate_account_id,omitempty"`
+	CandidateConversationUUID string          `json:"candidate_conversation_uuid,omitempty"`
+	CandidateGeneration       int             `json:"candidate_generation,omitempty"`
+	CandidateReason           string          `json:"candidate_reason,omitempty"`
+	CandidateReady            bool            `json:"candidate_ready,omitempty"`
+	History                   json.RawMessage `json:"-" gorm:"type:text"`
+	PendingHistory            json.RawMessage `json:"-" gorm:"type:text"`
+	LastAssistant             json.RawMessage `json:"-" gorm:"type:text"`
+	LastResponse              json.RawMessage `json:"-" gorm:"type:text"`
+	LastFingerprint           string          `json:"-"`
+	PendingFingerprint        string          `json:"-"`
+	State                     string          `json:"state" gorm:"index;not null;default:active"`
+	LastError                 string          `json:"last_error,omitempty"`
+	MigrationCount            int             `json:"migration_count" gorm:"not null;default:0"`
+	LastUsedAt                time.Time       `json:"last_used_at" gorm:"index"`
+	ExpiresAt                 time.Time       `json:"expires_at" gorm:"index"`
+	CreatedAt                 time.Time       `json:"created_at"`
+	UpdatedAt                 time.Time       `json:"updated_at"`
 }
 
 // Session 保留简短名称，供调度与后台调用。
@@ -208,15 +213,32 @@ func ListExpiredSessions(now time.Time, limit int) ([]ConversationSession, error
 
 // PurgeSessionPayload 清除已到期的正文，保留有限绑定元数据供网页删除重试。
 func PurgeSessionPayload(id uint) error {
-	return db.Model(&ConversationSession{}).Where("id = ? AND state <> ?", id, "pending").Updates(map[string]any{
-		"state": "expired", "history": nil, "pending_history": nil, "last_assistant": nil, "last_response": nil,
-		"last_fingerprint": "", "pending_fingerprint": "",
-	}).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&ConversationSession{}).Where("id = ? AND state <> ?", id, "pending").Updates(map[string]any{
+			"state": "expired", "history": nil, "pending_history": nil, "last_assistant": nil, "last_response": nil,
+			"last_fingerprint": "", "pending_fingerprint": "",
+			"candidate_account_id": 0, "candidate_conversation_uuid": "", "candidate_generation": 0,
+			"candidate_reason": "", "candidate_ready": false,
+		})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		// 轮次只保留在恢复期内，避免清空旧字段后分支正文和重放结果仍留在新表中。
+		if err := tx.Where("session_id = ?", id).Delete(&SessionTurn{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("session_id = ?", id).Delete(&SessionNode{}).Error
+	})
 }
 
 // RecoverPendingSessions 在服务启动时把未确认的轮次转为不确定，不能盲目重发。
 func RecoverPendingSessions() error {
-	return db.Model(&ConversationSession{}).Where("state = ?", "pending").Updates(map[string]any{"state": "uncertain", "last_error": "服务重启时上一轮尚未确认完成"}).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&ConversationSession{}).Where("state = ?", "pending").Updates(map[string]any{"state": "uncertain", "last_error": "服务重启时上一轮尚未确认完成"}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&SessionTurn{}).Where("status = ?", "pending").Updates(map[string]any{"status": "uncertain", "last_error": "服务重启时上一轮尚未确认完成"}).Error
+	})
 }
 
 // SessionStorageBytes 统计恢复正文占用，供发送前的软容量检查。
@@ -226,6 +248,14 @@ func SessionStorageBytes() (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("统计会话存储失败: %w", err)
 	}
+	var nodeBytes, turnBytes int64
+	if err := db.Model(&SessionNode{}).Select("COALESCE(SUM(length(CAST(message AS BLOB))), 0)").Scan(&nodeBytes).Error; err != nil {
+		return 0, fmt.Errorf("统计消息节点存储失败: %w", err)
+	}
+	if err := db.Model(&SessionTurn{}).Select("COALESCE(SUM(COALESCE(length(CAST(replay_output AS BLOB)), 0) + COALESCE(length(CAST(usage AS BLOB)), 0)), 0)").Scan(&turnBytes).Error; err != nil {
+		return 0, fmt.Errorf("统计轮次存储失败: %w", err)
+	}
+	bytes += nodeBytes + turnBytes
 	return bytes, nil
 }
 
@@ -236,9 +266,53 @@ func ListSessionVersions(sessionID uint) ([]SessionVersion, error) {
 	return result, err
 }
 
+// ListDiscardedSessionChats 从候选放弃事件读取待清理网页 chat，不额外建立一套绑定版本。
+func ListDiscardedSessionChats(sessionID uint) ([]SessionVersion, error) {
+	var events []SessionEvent
+	err := db.Select("generation", "to_account_id", "conversation_uuid", "created_at").Where("session_id = ? AND kind = ? AND to_account_id <> 0 AND conversation_uuid <> ?", sessionID, "candidate_discarded", "").Order("id ASC").Find(&events).Error
+	if err != nil {
+		return nil, err
+	}
+	result := []SessionVersion{}
+	seen := map[string]bool{}
+	for _, event := range events {
+		identity := fmt.Sprintf("%d:%s", event.ToAccountID, event.ConversationUUID)
+		if seen[identity] {
+			continue
+		}
+		seen[identity] = true
+		result = append(result, SessionVersion{SessionID: sessionID, Generation: event.Generation, AccountID: event.ToAccountID, ConversationUUID: event.ConversationUUID, CreatedAt: event.CreatedAt})
+	}
+	return result, nil
+}
+
 // WalkActiveSessionHistories 逐条读取尚未清理的恢复历史，供附件引用清理使用。
 // 回调同步执行且不应再次访问数据库，避免单连接 SQLite 等待自身释放游标。
 func WalkActiveSessionHistories(visit func(json.RawMessage) error) error {
+	if err := walkLegacySessionHistories(visit); err != nil {
+		return err
+	}
+	// 新节点按单条消息遍历；附件扫描递归处理JSON，不需要复制整条父链。
+	rows, err := db.Table("session_nodes").Select("session_nodes.message").Joins("JOIN conversation_sessions ON conversation_sessions.id = session_nodes.session_id").Where("conversation_sessions.state <> ?", "expired").Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var message []byte
+		if err := rows.Scan(&message); err != nil {
+			return err
+		}
+		if len(message) > 0 {
+			if err := visit(json.RawMessage(message)); err != nil {
+				return err
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func walkLegacySessionHistories(visit func(json.RawMessage) error) error {
 	rows, err := db.Model(&ConversationSession{}).Select("history", "pending_history").Where("state <> ?", "expired").Rows()
 	if err != nil {
 		return err

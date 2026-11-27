@@ -110,6 +110,7 @@ type SessionInput struct {
 	APIKeyID      string
 	Messages      json.RawMessage
 	ConfigHash    string
+	SystemHash    string
 	Release       func()
 	Render        func(json.RawMessage) (string, error)
 	VisibleOutput func(string) string
@@ -118,9 +119,41 @@ type SessionInput struct {
 // CompletionState 只在明确终止后允许成为下一轮的网页父消息。
 type CompletionState struct {
 	AssistantUUID string
+	HumanUUID     string
 	ParentUUID    string
 	StopReason    string
 	Completed     bool
+}
+
+// WebConversation 是网页消息树；每条消息保留真实父节点，供原 chat 恢复核对。
+type WebConversation struct {
+	UUID     string       `json:"uuid"`
+	Messages []WebMessage `json:"chat_messages"`
+}
+
+type WebMessage struct {
+	UUID       string            `json:"uuid"`
+	ParentUUID string            `json:"parent_message_uuid"`
+	Sender     string            `json:"sender"`
+	Text       string            `json:"text"`
+	Content    []WebContentBlock `json:"content"`
+	StopReason string            `json:"stop_reason"`
+}
+
+type WebContentBlock struct {
+	Type           string `json:"type"`
+	Text           string `json:"text"`
+	StartTimestamp string `json:"start_timestamp"`
+	StopTimestamp  string `json:"stop_timestamp"`
+}
+
+// ConversationMissingError 只表示网页已明确确认该 chat 不存在，不包含鉴权或网络故障。
+type ConversationMissingError struct {
+	StatusCode int
+}
+
+func (e *ConversationMissingError) Error() string {
+	return "原网页会话已不存在，需要在原账号恢复历史"
 }
 
 // UpstreamRefusalError 表示上游明确拒绝本轮输入，不能按账号故障换号重试。

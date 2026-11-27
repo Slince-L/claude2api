@@ -41,6 +41,13 @@ func TestSessionAdministration(t *testing.T) {
 	if err := repository.SaveSession(session); err != nil {
 		t.Fatal(err)
 	}
+	checkpoint, err := repository.SaveSessionHistory(session.ID, []json.RawMessage{json.RawMessage(`{"role":"assistant","content":"private-checkpoint-content"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.SaveSessionTurn(&repository.SessionTurn{SessionID: session.ID, Generation: session.Generation, OutputHeadID: checkpoint.ID, AssistantUUID: "web-assistant-A", Status: "completed", ReplayOutput: "private-replay-content"}); err != nil {
+		t.Fatal(err)
+	}
 	key, err := repository.CreateAPIKey("test-key", "local-bridge-key")
 	if err != nil {
 		t.Fatal(err)
@@ -74,13 +81,19 @@ func TestSessionAdministration(t *testing.T) {
 		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), "private-") || strings.Contains(response.Body.String(), "local-bridge-key") {
 			t.Fatalf("会话管理应只返回元数据：%d %s", response.Code, response.Body.String())
 		}
+		if path == "/api/sessions/1" && !strings.Contains(response.Body.String(), `"checkpoint_count":1`) {
+			t.Fatalf("详情缺少当前绑定的续聊检查点数量：%s", response.Body.String())
+		}
 	}
 	for _, action := range []struct{ path, state string }{{"reset", "needs_rebuild"}, {"close", "closed"}} {
 		response := request(http.MethodPost, "/api/sessions/1/"+action.path, `{}`, true)
 		updated, err := repository.SessionByID(session.ID)
-		if response.Code != http.StatusOK || err != nil || updated.State != action.state || string(updated.History) != string(session.History) {
+		if response.Code != http.StatusOK || err != nil || updated.State != action.state || string(updated.History) != string(session.History) || updated.AccountID != account.ID || updated.ConversationUUID != "web-chat-A" {
 			t.Fatalf("后台操作不能丢失恢复历史：%d %+v %v", response.Code, updated, err)
 		}
+	}
+	if response := request(http.MethodPost, "/api/sessions/1/reset", `{}`, true); response.Code != http.StatusConflict {
+		t.Fatalf("已结束的session不能通过核对操作重新启用：%d %s", response.Code, response.Body.String())
 	}
 	response := request(http.MethodPost, "/api/accounts/state", `{"email":"session-test@example.com","disabled":true}`, true)
 	if response.Code != http.StatusOK || !repository.AccountByEmail(account.Email).Disabled {

@@ -81,16 +81,36 @@ func AdminSessionDetail(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "暂时无法读取会话记录，请稍后重试"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"session": sessionAdminView(*session, sessionAccountEmails()), "events": events})
+	checkpoints, err := repository.CountSessionCheckpoints(id, session.Generation)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "暂时无法读取续聊检查点，请稍后重试"})
+		return
+	}
+	view := sessionAdminView(*session, sessionAccountEmails())
+	view["checkpoint_count"] = checkpoints
+	c.JSON(http.StatusOK, gin.H{"session": view, "events": events})
 }
 
-// AdminSessionReset 标记下一轮恢复历史，不在后台另发模型请求。
+// AdminSessionReset 标记下一轮核对原网页会话，保留现有账号和 chat，不在后台另发模型请求。
 func AdminSessionReset(c *gin.Context) {
 	id, ok := adminSessionID(c)
 	if !ok {
 		return
 	}
-	if err := repository.MarkSessionReset(id, "管理员标记下轮重建"); err != nil {
+	session, err := repository.SessionByID(id)
+	if err != nil || session == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "这条会话已不存在，请刷新列表"})
+		return
+	}
+	if session.State == "closed" || session.State == "expired" {
+		c.JSON(http.StatusConflict, gin.H{"error": "这条会话已结束或到期，请从客户端新建会话"})
+		return
+	}
+	if session.State == "pending" {
+		c.JSON(http.StatusConflict, gin.H{"error": "本轮正在处理，请等待结束后再核对"})
+		return
+	}
+	if err := repository.MarkSessionReset(id, "管理员要求下轮核对原会话，保留当前账号和网页 chat"); err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": "暂时无法标记这条会话，请刷新后重试"})
 		return
 	}

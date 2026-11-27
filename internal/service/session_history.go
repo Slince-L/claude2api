@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,7 +17,9 @@ import (
 // 会话历史保留结构，图片正文只写磁盘一次，避免历史 Base64 在数据库中成倍增长。
 func normalizeSessionHistory(raw json.RawMessage, images []string, scope string) ([]json.RawMessage, error) {
 	var messages []map[string]any
-	if err := json.Unmarshal(raw, &messages); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&messages); err != nil {
 		return nil, fmt.Errorf("会话消息格式不正确")
 	}
 	imageIndex := 0

@@ -19,7 +19,7 @@ func sessionTestDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.AutoMigrate(&Account{}, &APIKey{}, &ConversationSession{}, &SessionEvent{}, &SessionVersion{}); err != nil {
+	if err := conn.AutoMigrate(&Account{}, &APIKey{}, &ConversationSession{}, &SessionEvent{}, &SessionVersion{}, &SessionNode{}, &SessionTurn{}); err != nil {
 		t.Fatal(err)
 	}
 	db = conn

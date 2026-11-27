@@ -3,7 +3,6 @@ package adapter
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -199,8 +198,12 @@ func anthropicToolResultText(content any) string {
 }
 
 func anthropicNonStream(c *gin.Context, model string, prompt service.Prompt) {
-	content, usage, ok := runNonStream(c, "messages", model, prompt)
-	if !ok {
+	output := newMessageOutput(nil)
+	output.open(gin.H{"type": "text", "text": ""})
+	_, usage, err := runAndCollect("messages", model, false, prompt, func(text string) {
+		output.delta(gin.H{"type": "text_delta", "text": text})
+	}, output.assistant)
+	if messagesErrorResponse(c, nil, err) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -208,7 +211,7 @@ func anthropicNonStream(c *gin.Context, model string, prompt service.Prompt) {
 		"type":          "message",
 		"role":          "assistant",
 		"model":         model,
-		"content":       []gin.H{{"type": "text", "text": content}},
+		"content":       output.blocks,
 		"stop_reason":   "end_turn",
 		"stop_sequence": nil,
 		"usage":         gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens},
@@ -217,11 +220,12 @@ func anthropicNonStream(c *gin.Context, model string, prompt service.Prompt) {
 
 type messageStream struct {
 	*sseWriter
-	index int
+	*messageOutput
 }
 
 func newMessageStream(c *gin.Context, model string) *messageStream {
-	stream := &messageStream{newSSE(c), -1}
+	writer := newSSE(c)
+	stream := &messageStream{writer, newMessageOutput(writer.event)}
 	stream.event("message_start", gin.H{
 		"type": "message_start",
 		"message": gin.H{
@@ -233,40 +237,130 @@ func newMessageStream(c *gin.Context, model string) *messageStream {
 	return stream
 }
 
-func (s *messageStream) open(block gin.H) {
-	s.index++
-	s.event("content_block_start", gin.H{"type": "content_block_start", "index": s.index, "content_block": block})
+// messageOutput 同时组装实际交付内容和流式事件，避免流/非流、持久历史分别解析后产生分歧。
+type messageOutput struct {
+	blocks    []gin.H
+	index     int
+	toolIndex int
+	opened    bool
+	inputJSON strings.Builder
+	emit      func(string, any)
 }
 
-func (s *messageStream) delta(delta gin.H) {
-	s.event("content_block_delta", gin.H{"type": "content_block_delta", "index": s.index, "delta": delta})
+func newMessageOutput(emit func(string, any)) *messageOutput {
+	return &messageOutput{blocks: []gin.H{}, index: -1, emit: emit}
 }
 
-func (s *messageStream) close() {
-	if s.index >= 0 {
-		s.event("content_block_stop", gin.H{"type": "content_block_stop", "index": s.index})
+func (output *messageOutput) send(name string, payload any) {
+	if output.emit != nil {
+		output.emit(name, payload)
 	}
 }
 
-func (s *messageStream) stop(reason string, usage repository.TextUsage) {
-	s.event("message_delta", gin.H{
+func (output *messageOutput) open(block gin.H) {
+	output.index++
+	output.opened = true
+	output.inputJSON.Reset()
+	output.blocks = append(output.blocks, block)
+	output.send("content_block_start", gin.H{"type": "content_block_start", "index": output.index, "content_block": block})
+}
+
+func (output *messageOutput) delta(delta gin.H) {
+	if !output.opened {
+		return
+	}
+	block := output.blocks[output.index]
+	switch delta["type"] {
+	case "text_delta":
+		text, _ := delta["text"].(string)
+		current, _ := block["text"].(string)
+		block["text"] = current + text
+	case "input_json_delta":
+		partial, _ := delta["partial_json"].(string)
+		output.inputJSON.WriteString(partial)
+	}
+	output.send("content_block_delta", gin.H{"type": "content_block_delta", "index": output.index, "delta": delta})
+}
+
+func (output *messageOutput) close() {
+	if !output.opened {
+		return
+	}
+	if output.inputJSON.Len() > 0 {
+		var input map[string]any
+		if json.Unmarshal([]byte(output.inputJSON.String()), &input) == nil {
+			output.blocks[output.index]["input"] = input
+		}
+	}
+	output.opened = false
+	output.send("content_block_stop", gin.H{"type": "content_block_stop", "index": output.index})
+}
+
+func (output *messageOutput) stop(reason string, usage repository.TextUsage) {
+	output.send("message_delta", gin.H{
 		"type": "message_delta", "delta": gin.H{"stop_reason": reason, "stop_sequence": nil},
 		"usage": gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens},
 	})
-	s.event("message_stop", gin.H{"type": "message_stop"})
+	output.send("message_stop", gin.H{"type": "message_stop"})
 }
 
-// 网页拒绝没有可交付正文，必须返回协议错误，不能伪装成助手文本诱导客户端继续重试。
-func messagesRefusalResponse(c *gin.Context, stream *messageStream, err error) bool {
-	var refusal *service.UpstreamRefusalError
-	if !errors.As(err, &refusal) {
+func (output *messageOutput) assistant() json.RawMessage {
+	raw, _ := json.Marshal(gin.H{"role": "assistant", "content": output.blocks})
+	return raw
+}
+
+func (output *messageOutput) tagged(prompt service.Prompt, event TaggedStreamEvent) {
+	if event.BlockType == BlockThinking {
+		return
+	}
+	switch event.Type {
+	case EventBlockStart:
+		output.open(gin.H{"type": "text", "text": ""})
+	case EventBlockDelta:
+		output.delta(gin.H{"type": "text_delta", "text": event.Text})
+	case EventBlockEnd:
+		output.close()
+	case EventToolCall:
+		output.open(gin.H{"type": "tool_use", "id": sessionToolID(prompt, output.toolIndex), "name": event.Name, "input": gin.H{}})
+		output.toolIndex++
+		output.delta(gin.H{"type": "input_json_delta", "partial_json": argsJSON(event.Arguments)})
+		output.close()
+	}
+}
+
+// 服务错误必须保留状态并返回协议错误，不能伪装为助手正文或非标准 stop_reason。
+func messagesErrorResponse(c *gin.Context, stream *messageStream, err error) bool {
+	if err == nil {
 		return false
 	}
-	payload := gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": refusal.Error()}}
+	status, message := http.StatusBadGateway, err.Error()
+	var upstream *service.CompletionError
+	if errors.As(err, &upstream) && upstream.StatusCode >= 400 {
+		status = upstream.StatusCode
+	}
+	var refusal *service.UpstreamRefusalError
+	if errors.As(err, &refusal) {
+		status, message = http.StatusBadRequest, refusal.Error()
+	}
+	errorType := "api_error"
+	switch status {
+	case http.StatusBadRequest, http.StatusConflict, http.StatusUnprocessableEntity:
+		errorType = "invalid_request_error"
+	case http.StatusUnauthorized:
+		errorType = "authentication_error"
+	case http.StatusForbidden:
+		errorType = "permission_error"
+	case http.StatusNotFound:
+		errorType = "not_found_error"
+	case http.StatusTooManyRequests:
+		errorType = "rate_limit_error"
+	}
+	payload := gin.H{"type": "error", "error": gin.H{"type": errorType, "message": message}}
 	if stream != nil {
+		stream.close()
 		stream.event("error", payload)
 	} else {
-		c.JSON(http.StatusBadRequest, payload)
+		c.JSON(status, payload)
 	}
 	return true
 }
@@ -276,54 +370,28 @@ func anthropicStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream.open(gin.H{"type": "text", "text": ""})
 	_, usage, err := runAndCollect("messages", model, true, prompt, func(text string) {
 		stream.delta(gin.H{"type": "text_delta", "text": text})
-	})
-	if messagesRefusalResponse(c, stream, err) {
+	}, stream.assistant)
+	if messagesErrorResponse(c, stream, err) {
 		return
 	}
-	stop := "end_turn"
-	if err != nil {
-		stream.delta(gin.H{"type": "text_delta", "text": "\n[错误] " + err.Error()})
-		stop = "error"
-	}
 	stream.close()
-	stream.stop(stop, usage)
+	stream.stop("end_turn", usage)
 }
 
 // anthropicToolNonStream 带 tools 的非流式：解析标签协议后输出 content blocks。
 func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt) {
 	// 完整解析工具标签，避免思考文本先耗尽输出预算后留下半截协议。
-	raw, usage, err := runTaggedOutput("messages", model, false, prompt, func(TaggedStreamEvent) {})
-	if err != nil {
-		if messagesRefusalResponse(c, nil, err) {
-			return
-		}
-		apiError(c, http.StatusBadGateway, err.Error())
+	output := newMessageOutput(nil)
+	_, usage, err := runTaggedOutput("messages", model, false, prompt, func(event TaggedStreamEvent) {
+		output.tagged(prompt, event)
+	}, output.assistant)
+	if messagesErrorResponse(c, nil, err) {
 		return
 	}
 
-	// 容错解析：上游若不遵守标签协议，降级为纯文本最终回答，绝不报错。
-	parsed := parseMessagesToolOutput(raw)
-
-	content := make([]gin.H, 0, 2)
-	// 内部思考不转换为 text，仅展示最终回答或工具调用。
 	stop := "end_turn"
-	if parsed.IsToolCall() {
-		for index, tc := range parsed.ToolCalls {
-			content = append(content, gin.H{
-				"type":  "tool_use",
-				"id":    sessionToolID(prompt, index),
-				"name":  tc.Name,
-				"input": tc.Arguments,
-			})
-		}
+	if output.toolIndex > 0 {
 		stop = "tool_use"
-	} else if text := strings.TrimSpace(parsed.FinalAnswer); text != "" {
-		content = append(content, gin.H{"type": "text", "text": parsed.FinalAnswer})
-	}
-	// 只出现思考时返回可重试提示，不用隐藏原文补齐空 content。
-	if len(content) == 0 {
-		apiError(c, http.StatusBadGateway, "模型本轮没有返回正文，请重试")
-		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -331,7 +399,7 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 		"type":          "message",
 		"role":          "assistant",
 		"model":         model,
-		"content":       content,
+		"content":       output.blocks,
 		"stop_reason":   stop,
 		"stop_sequence": nil,
 		"usage":         gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens},
@@ -342,47 +410,15 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream := newMessageStream(c, model)
 	stopReason := "end_turn"
-	toolIndex := 0
-	visibleBlock := false
 
 	_, usage, err := runTaggedStream("messages", model, prompt, func(ev TaggedStreamEvent) {
-		if ev.BlockType == BlockThinking {
-			return
-		}
-		switch ev.Type {
-		case EventBlockStart:
-			visibleBlock = true
-			stream.open(gin.H{"type": "text", "text": ""})
-		case EventBlockDelta:
-			if ev.Text == "" {
-				return
-			}
-			stream.delta(gin.H{"type": "text_delta", "text": ev.Text})
-		case EventBlockEnd:
-			stream.close()
-		case EventToolCall:
-			visibleBlock = true
-			stopReason = "tool_use"
-			stream.open(gin.H{
-				"type": "tool_use", "id": sessionToolID(prompt, toolIndex), "name": ev.Name, "input": gin.H{},
-			})
-			toolIndex++
-			stream.delta(gin.H{"type": "input_json_delta", "partial_json": argsJSON(ev.Arguments)})
-			stream.close()
-		}
-	})
-	if messagesRefusalResponse(c, stream, err) {
+		stream.tagged(prompt, ev)
+	}, stream.assistant)
+	if messagesErrorResponse(c, stream, err) {
 		return
 	}
-	if err == nil && !visibleBlock {
-		err = fmt.Errorf("模型本轮没有返回正文，请重试")
-	}
-	if err != nil {
-		// 始终新开一个 text 块承载错误信息，避免写入已关闭/非文本块。
-		stream.open(gin.H{"type": "text", "text": ""})
-		stream.delta(gin.H{"type": "text_delta", "text": "\n[错误] " + err.Error()})
-		stream.close()
-		stopReason = "error"
+	if stream.toolIndex > 0 {
+		stopReason = "tool_use"
 	}
 	stream.stop(stopReason, usage)
 }

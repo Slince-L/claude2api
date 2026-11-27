@@ -109,7 +109,7 @@ func sanitizeSystemPrompt(text string) string {
 	return strings.TrimSpace(text)
 }
 
-func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, emit func(string)) (string, repository.TextUsage, error) {
+func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, emit func(string), delivery ...func() json.RawMessage) (string, repository.TextUsage, error) {
 	start := time.Now()
 	firstTokenMs := int64(0)
 	firstSeen := false
@@ -163,7 +163,7 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 	if hideThinking && err == nil && strings.TrimSpace(text) == "" {
 		err = fmt.Errorf("模型本轮没有返回正文，请重试")
 	}
-	usage, finishErr := logCompletion(endpoint, model, stream, prompt, text, res, err, start, firstTokenMs)
+	usage, finishErr := logCompletion(endpoint, model, stream, prompt, text, res, err, start, firstTokenMs, delivery...)
 	if err == nil {
 		err = finishErr
 	}
@@ -173,7 +173,7 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt) (string, repository.TextUsage, bool) {
 	text, usage, err := runAndCollect(endpoint, model, false, prompt, nil)
 	if err != nil {
-		if endpoint == "messages" && messagesRefusalResponse(c, nil, err) {
+		if endpoint == "messages" && messagesErrorResponse(c, nil, err) {
 			return text, usage, false
 		}
 		code := http.StatusBadGateway
@@ -186,10 +186,17 @@ func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt)
 	return text, usage, err == nil
 }
 
-func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, output string, res service.CompletionResult, err error, start time.Time, firstTokenMs int64) (repository.TextUsage, error) {
+func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, output string, res service.CompletionResult, err error, start time.Time, firstTokenMs int64, delivery ...func() json.RawMessage) (repository.TextUsage, error) {
 	var finishErr error
 	if res.Finish != nil {
-		finishErr = res.Finish(deliveredAssistant(prompt, output), output, err)
+		var assistant json.RawMessage
+		if len(delivery) > 0 && delivery[0] != nil {
+			// 会话保存必须使用协议层实际交付的有序内容，保留文字、工具和空白。
+			assistant = delivery[0]()
+		} else {
+			assistant = deliveredAssistant(prompt, output)
+		}
+		finishErr = res.Finish(assistant, output, err)
 		if finishErr != nil {
 			slog.Error("[会话] 保存本轮结果失败", "err", finishErr)
 			if err == nil {

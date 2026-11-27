@@ -45,3 +45,44 @@ func TestMessagesRefusalContract(t *testing.T) {
 		}
 	}
 }
+
+// 409、429 和网络故障保留真实错误分类；流式已开始时通过 error 事件终止，不能添加错误正文。
+func TestMessagesServiceErrorStatus(t *testing.T) {
+	old := runner
+	t.Cleanup(func() { runner = old })
+	for _, tc := range []struct {
+		name, errorType string
+		status          int
+		tools, stream   bool
+	}{
+		{"工具限流", "rate_limit_error", 429, true, false},
+		{"工具待核对", "invalid_request_error", 409, true, true},
+		{"普通网络错误", "api_error", 502, false, false},
+		{"普通断流", "api_error", 502, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner = testRunner(func(_ string, _ service.Prompt, emit func(string)) (service.CompletionResult, error) {
+				if tc.stream {
+					emit("已生成片段")
+				}
+				return service.CompletionResult{StatusCode: tc.status}, &service.CompletionError{StatusCode: tc.status, Err: fmt.Errorf("本轮需要核对")}
+			})
+			toolJSON := ""
+			if tc.tools {
+				toolJSON = `,"tools":[{"name":"Read","input_schema":{"type":"object"}}]`
+			}
+			body := fmt.Sprintf(`{"model":"test","stream":%v,"messages":[{"role":"user","content":"继续"}]%s}`, tc.stream, toolJSON)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+			AnthropicMessages(c)
+			wire := w.Body.String()
+			if !strings.Contains(wire, `"type":"`+tc.errorType+`"`) || !strings.Contains(wire, "本轮需要核对") || strings.Contains(wire, "[错误]") || strings.Contains(wire, `"type":"message_stop"`) || strings.Contains(wire, `"stop_reason":"error"`) {
+				t.Fatalf("错误分类丢失或伪装为助手正文：%d %s", w.Code, wire)
+			}
+			if tc.stream && !strings.Contains(wire, "event: error\n") || !tc.stream && w.Code != tc.status {
+				t.Fatalf("错误状态或SSE契约不正确：%d %s", w.Code, wire)
+			}
+		})
+	}
+}

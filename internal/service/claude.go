@@ -115,7 +115,7 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("网页会话初始化 HTTP %d", resp.StatusCode)
+		return &CompletionError{StatusCode: resp.StatusCode, Err: fmt.Errorf("网页会话初始化 HTTP %d", resp.StatusCode)}
 	}
 	return nil
 }
@@ -138,7 +138,7 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	}
 	slog.Debug("[ClaudeAI] GetUserInfo 响应", "status", resp.StatusCode, "body", utils.Truncate(string(body), 500))
 	if resp.StatusCode != fhttp.StatusOK {
-		return nil, fmt.Errorf("查询账号信息 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+		return nil, &CompletionError{StatusCode: resp.StatusCode, Err: fmt.Errorf("查询账号信息 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))}
 	}
 
 	var acct ClaudeAccount
@@ -277,6 +277,14 @@ func (claudeAI *ClaudeAI) updatePaprika(value any) error {
 
 // CreateConversation 新建会话。
 func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, error) {
+	return claudeAI.CreateConversationWithID(model, think, uuid.NewString())
+}
+
+// CreateConversationWithID 使用调用方已持久化的候选 UUID 创建会话，创建结果未知时可核对同一 ID。
+func (claudeAI *ClaudeAI) CreateConversationWithID(model string, think bool, convID string) (string, error) {
+	if _, err := uuid.Parse(convID); err != nil {
+		return "", fmt.Errorf("网页会话 UUID 格式需要检查: %w", err)
+	}
 	claudeAI.modeMu.Lock()
 	if !claudeAI.modeSet || claudeAI.thinking != think {
 		var mode any
@@ -292,7 +300,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 	claudeAI.modeMu.Unlock()
 
 	reqBody, err := json.Marshal(map[string]any{
-		"uuid":                             uuid.NewString(),
+		"uuid":                             convID,
 		"name":                             "",
 		"include_conversation_preferences": true,
 		"model":                            model,
@@ -319,7 +327,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 		return "", fmt.Errorf("读取响应体失败: %w", err)
 	}
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
-		return "", fmt.Errorf("创建会话 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+		return "", &CompletionError{StatusCode: resp.StatusCode, RetryAfterSeconds: retryAfterSeconds(resp.Header.Get("Retry-After")), Err: fmt.Errorf("创建会话 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))}
 	}
 
 	var out struct {
@@ -331,7 +339,77 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 	if out.UUID == "" {
 		return "", errors.New("会话响应缺少 uuid")
 	}
+	if out.UUID != convID {
+		return "", errors.New("网页返回的会话 UUID 与已登记候选不一致，请核对原候选会话")
+	}
 	return out.UUID, nil
+}
+
+// GetConversation 读取原 chat 的完整消息树；只对明确 404/410 判定丢失，其他故障保留原绑定。
+func (claudeAI *ClaudeAI) GetConversation(convID string) (*WebConversation, error) {
+	if _, err := uuid.Parse(convID); err != nil {
+		return nil, fmt.Errorf("网页会话 UUID 格式需要检查: %w", err)
+	}
+	target := fmt.Sprintf("%s/api/organizations/%s/chat_conversations/%s?tree=True&rendering_mode=messages", claudeAIBaseURL, claudeAI.orgUUID, convID)
+	req, err := claudeAI.request(fhttp.MethodGet, target, nil)
+	if err != nil {
+		return nil, fmt.Errorf("构造会话核对请求失败: %w", err)
+	}
+	req.Header.Del("content-type")
+	req.Header.Set("accept", "application/json")
+	req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
+	resp, err := claudeAI.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("原网页会话核对暂未完成: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == fhttp.StatusNotFound || resp.StatusCode == fhttp.StatusGone {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, &ConversationMissingError{StatusCode: resp.StatusCode}
+	}
+	if resp.StatusCode != fhttp.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, &CompletionError{StatusCode: resp.StatusCode, Err: fmt.Errorf("原网页会话核对 HTTP %d，请稍后重试或检查账号状态", resp.StatusCode)}
+	}
+	var conversation WebConversation
+	// 一次只核对一个 chat；超过上限不能当作不存在，更不能自动换绑。
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&conversation); err != nil {
+		return nil, fmt.Errorf("原网页消息树暂无法完整读取: %w", err)
+	}
+	if conversation.UUID != convID {
+		return nil, errors.New("网页消息树缺少正确会话 UUID，请保留原绑定并稍后核对")
+	}
+	return &conversation, nil
+}
+
+// TextContent 提取消息文本以核对 human 提示词；assistant 恢复必须使用 CompletionText，避免网页附加块混入。
+func (message WebMessage) TextContent() string {
+	if len(message.Content) == 0 {
+		return message.Text
+	}
+	var text strings.Builder
+	for _, block := range message.Content {
+		if block.Type == "text" {
+			text.WriteString(block.Text)
+		}
+	}
+	return text.String()
+}
+
+// CompletionText 仅返回网页确认生成的正文。实测消息树会附加无时间戳的 text 块，
+// 它们并未出现在 SSE 正文中，直接拼接会把网页附加内容错误重放给客户端。
+// 没有可确认的生成块时返回空，由调用方保留待核对状态，不能拿未知文本冒充回答。
+func (message WebMessage) CompletionText() string {
+	if message.Sender != "assistant" {
+		return ""
+	}
+	var text strings.Builder
+	for _, block := range message.Content {
+		if block.Type == "text" && block.StartTimestamp != "" && block.StopTimestamp != "" {
+			text.WriteString(block.Text)
+		}
+	}
+	return text.String()
 }
 
 // SendMessage 发送提示词。
@@ -419,12 +497,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 
 	if resp.StatusCode == fhttp.StatusTooManyRequests {
 		body, _ := io.ReadAll(resp.Body)
-		retryAfter, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
-		if retryAfter <= 0 {
-			if until, err := time.Parse(time.RFC1123, resp.Header.Get("Retry-After")); err == nil {
-				retryAfter = int(time.Until(until).Seconds())
-			}
-		}
+		retryAfter := retryAfterSeconds(resp.Header.Get("Retry-After"))
 		return 429, nil, &CompletionError{StatusCode: 429, RetryAfterSeconds: retryAfter, Err: fmt.Errorf("网页账号暂时限流，请稍后重试: %s", string(body))}
 	}
 	if resp.StatusCode != fhttp.StatusOK {
@@ -479,6 +552,16 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		return status, next, recoveryErr
 	}
 	return 200, record, parseErr
+}
+
+func retryAfterSeconds(value string) int {
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return seconds
+	}
+	if until, err := time.Parse(time.RFC1123, value); err == nil {
+		return max(0, int(time.Until(until).Seconds()))
+	}
+	return 0
 }
 
 type idleResponseBody struct {
@@ -536,6 +619,7 @@ func parseCompletionSSEVisible(raw io.Reader, onText func(string), state *Comple
 		}
 		if ev.Type == "message_start" && state != nil {
 			state.AssistantUUID = ev.Message.UUID
+			state.HumanUUID = ev.Message.ParentUUID
 			state.ParentUUID = ev.Message.ParentUUID
 		}
 		// 网页终止原因可能位于增量或终止事件；保留原值，不能把 refusal 当作普通空回答。

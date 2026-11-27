@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"claude2api/internal/repository"
@@ -12,7 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 仅专用网关 Key 可以声明用户身份，普通调用缺少标识时仍按独立请求处理。
+// 可信网关 Key 可以声明用户身份；其余已认证请求只在接入 Key 自身范围内绑定会话。
 func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *service.Prompt) error {
 	prompt.Context = c.Request.Context()
 	var key string
@@ -22,10 +23,18 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 		key = c.GetHeader("x-api-key")
 	}
 	credential := repository.APIKeyByValue(key)
-	if credential == nil || !credential.TrustedIdentity || credential.GatewayNamespace == "" {
+	if credential == nil {
 		return nil
 	}
-	userID := strings.TrimSpace(c.GetHeader("X-Ikun-User-Id"))
+	scope := "api-key"
+	userID := "key:" + strconv.FormatInt(credential.ID, 10)
+	auditKeyID := strconv.FormatInt(credential.ID, 10)
+	if declaredUser := strings.TrimSpace(c.GetHeader("X-Ikun-User-Id")); credential.TrustedIdentity && credential.GatewayNamespace != "" && declaredUser != "" {
+		scope, userID = credential.GatewayNamespace, declaredUser
+		if upstreamKeyID := c.GetHeader("X-Ikun-Api-Key-Id"); upstreamKeyID != "" {
+			auditKeyID = upstreamKeyID
+		}
+	}
 	clientID := strings.TrimSpace(c.GetHeader("X-Claude-Code-Session-Id"))
 	var envelope map[string]json.RawMessage
 	_ = json.Unmarshal(prompt.RawRequest, &envelope)
@@ -49,7 +58,7 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 	if clientID == "" {
 		clientID = metadataID
 	}
-	if userID == "" || clientID == "" {
+	if clientID == "" {
 		return nil
 	}
 	for _, id := range []string{userID, clientID} {
@@ -75,7 +84,8 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 		Tools  []map[string]any
 	}{cleanSystem, cleanTools})
 	sum := sha256.Sum256(configBytes)
-	prompt.Session = &service.SessionInput{Scope: credential.GatewayNamespace, UserID: userID, ClientID: clientID, APIKeyID: c.GetHeader("X-Ikun-Api-Key-Id"), Messages: envelope["messages"], ConfigHash: hex.EncodeToString(sum[:])}
+	systemSum := sha256.Sum256([]byte(cleanSystem))
+	prompt.Session = &service.SessionInput{Scope: scope, UserID: userID, ClientID: clientID, APIKeyID: auditKeyID, Messages: envelope["messages"], ConfigHash: hex.EncodeToString(sum[:]), SystemHash: hex.EncodeToString(systemSum[:])}
 	if len(cleanTools) == 0 {
 		prompt.Session.VisibleOutput = stripThinkingTags
 	}
@@ -92,7 +102,7 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 		if len(tools) > 0 {
 			return buildToolPrompt(msgs, tools, true).Text + toolChoiceInstruction(req.ToolChoice) + "\nContinue with only the next assistant response.", nil
 		}
-		var parts []string
+		parts := []string{"No external tools are available for this turn. Return only the next assistant response as plain text."}
 		for _, msg := range msgs {
 			parts = append(parts, msg.Role+":\n"+msg.Content)
 		}
@@ -108,14 +118,15 @@ func deliveredAssistant(prompt service.Prompt, output string) json.RawMessage {
 	_ = json.Unmarshal(prompt.RawRequest, &request)
 	blocks := []map[string]any{}
 	if len(request.Tools) > 0 {
-		parsed := parseMessagesToolOutput(output)
-		if parsed.IsToolCall() {
-			for index, call := range parsed.ToolCalls {
-				blocks = append(blocks, map[string]any{"type": "tool_use", "id": sessionToolID(prompt, index), "name": call.Name, "input": call.Arguments})
-			}
-		} else if parsed.FinalAnswer != "" {
-			blocks = append(blocks, map[string]any{"type": "text", "text": parsed.FinalAnswer})
+		// 兼容非 Messages 调用者；Messages handler 直接提交实际发送的 blocks，不再从 raw 猜测。
+		content := newMessageOutput(nil)
+		parser := NewTaggedStreamParser()
+		events, _ := parser.Feed(output)
+		tail, _ := parser.Finish()
+		for _, event := range append(events, tail...) {
+			content.tagged(prompt, event)
 		}
+		return content.assistant()
 	}
 	if len(blocks) == 0 {
 		if prompt.HideThinking {
@@ -147,7 +158,7 @@ func parseMessagesToolOutput(raw string) TaggedOutput {
 			visible.WriteString(event.Text)
 		}
 	}
-	return TaggedOutput{ToolCalls: calls, FinalAnswer: strings.TrimSpace(visible.String()), HasFinal: len(calls) == 0}
+	return TaggedOutput{ToolCalls: calls, FinalAnswer: visible.String(), HasFinal: len(calls) == 0}
 }
 
 func sessionToolID(prompt service.Prompt, index int) string {

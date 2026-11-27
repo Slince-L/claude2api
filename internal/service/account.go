@@ -156,8 +156,12 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 	}
 
 	repository.UpdateAccount(account.Email, func(a *repository.Account) {
-		a.Email, a.OrgUUID, a.Status = info.Email, info.OrgUUID, "active"
-		a.LastError, a.Failures = "", 0
+		a.Email, a.OrgUUID = info.Email, info.OrgUUID
+		// 登录查询不能证明生成额度已恢复；限流标记留到真正生成成功再解除。
+		if a.Status != "rate_limited" {
+			a.Status = "active"
+			a.LastError, a.Failures = "", 0
+		}
 		// 手工验证登录成功不代表限流窗口已经恢复，保留仍有效的冷却。
 		if a.CooldownUntil != nil && !a.CooldownUntil.After(time.Now().UTC()) {
 			a.CooldownUntil = nil
