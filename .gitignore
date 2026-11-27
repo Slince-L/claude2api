@@ -13,3 +13,33 @@ sessionKey.txt
 # Python
 __pycache__/
 *.pyc
+
+# 本地账号、密钥与会话凭据，禁止随源码提交
+.env
+.env.*
+*.private.*
+*.pem
+*.key
+credentials/
+secrets/
+*credentials*.json
+*credentials*.txt
+*password*.txt
+*secret*.txt
+sessionKey*.txt
+cookie*.txt
+cookie*.json
+token*.txt
+token*.json
+api-key*.txt
+api_key*.txt
+
+# 运行记录与本地数据库可能包含账号和请求内容
+*.log
+*.pid
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
