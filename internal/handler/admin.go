@@ -22,7 +22,7 @@ func AdminAccounts(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"accounts": service.PublicAccounts()})
 }
 
-// AdminExportAccounts 校验本次输入的管理密码后，将全部非空 sessionKey 按行导出。
+// AdminExportAccounts 校验本次输入的管理密码后，按“邮箱——sessionKey”逐行导出。
 func AdminExportAccounts(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	var body struct {
@@ -37,18 +37,18 @@ func AdminExportAccounts(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "管理密码不匹配，请重新输入"})
 		return
 	}
-	keys := []string{}
+	lines := []string{}
 	for _, account := range repository.LoadAccounts() {
 		if key := service.SessionKey(&account); key != "" {
-			keys = append(keys, key)
+			lines = append(lines, account.Email+"——"+key)
 		}
 	}
-	if len(keys) == 0 {
+	if len(lines) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "暂无可导出的 sessionKey，请先导入账号"})
 		return
 	}
 	c.Header("Content-Disposition", `attachment; filename="sessionKeys.txt"`)
-	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(strings.Join(keys, "\n")+"\n"))
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(strings.Join(lines, "\n")+"\n"))
 }
 
 // AdminImportAccounts 批量导入账号。

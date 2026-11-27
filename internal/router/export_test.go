@@ -87,8 +87,8 @@ func TestAccountExport(t *testing.T) {
 				}
 				return
 			}
-			if response.Body.String() != "export-active\nexport-expired\nexport-paused\nexport-cooldown\n" {
-				t.Fatal("应按账号顺序导出全部非空 sessionKey，包括暂停和失效账号")
+			if response.Body.String() != "active@example.test——export-active\nexpired@example.test——export-expired\npaused@example.test——export-paused\ncooldown@example.test——export-cooldown\n" {
+				t.Fatal("应按账号顺序以“邮箱——sessionKey”格式导出，包括暂停和失效账号")
 			}
 			if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Content-Type") != "text/plain; charset=utf-8" || response.Header().Get("Content-Disposition") != `attachment; filename="sessionKeys.txt"` {
 				t.Fatal("导出必须返回禁止缓存的 TXT 附件")
