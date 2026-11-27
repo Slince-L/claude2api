@@ -133,8 +133,10 @@ func FormatToolsForPrompt(tools []map[string]any) string {
 			}
 		}
 		suffix := ""
-		if len(description) > 200 {
-			description = description[:200]
+		// 工具描述按字符截断；字节切片会截坏中文，JSON发送时替换坏字节，导致网页prompt与恢复哈希不一致。
+		descriptionRunes := []rune(description)
+		if len(descriptionRunes) > 200 {
+			description = string(descriptionRunes[:200])
 			suffix = "..."
 		}
 		lines = append(lines, fmt.Sprintf("- %s(%s): %s%s", name, argsDesc, description, suffix))

@@ -1,9 +1,26 @@
 package adapter
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
+
+// 中文工具描述不能在截断后变成非法UTF-8，发送前后文本须相同才能可靠核对原chat。
+func TestToolDescriptionJSONPreservesPrompt(t *testing.T) {
+	for _, text := range []string{strings.Repeat("中", 220), strings.Repeat("a", 220)} {
+		prompt := FormatToolsForPrompt([]map[string]any{{"name": "lookup", "description": text}})
+		encoded, err := json.Marshal(prompt)
+		var sent string
+		if err != nil || json.Unmarshal(encoded, &sent) != nil || !utf8.ValidString(prompt) || sent != prompt {
+			t.Fatalf("工具描述截断改变了实际发送内容：valid=%v err=%v", utf8.ValidString(prompt), err)
+		}
+		if !strings.HasSuffix(prompt, "...") {
+			t.Fatal("过长描述应保留截断提示")
+		}
+	}
+}
 
 // feedAll 把整段文本喂入流式解析器并收尾，返回全部事件。
 func feedAll(t *testing.T, chunks ...string) []TaggedStreamEvent {

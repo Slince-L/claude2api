@@ -169,7 +169,7 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 					head, headErr := repository.SaveSessionHistory(session.ID, incoming)
 					runErr = headErr
 					if runErr == nil {
-						turn = &repository.SessionTurn{SessionID: session.ID, Generation: generation, RequestFingerprint: fingerprint, InputHeadID: head.ID, ParentUUID: parent, SystemHash: input.SystemHash, Model: model, PromptHash: hashSession([]byte(text)), Status: "pending"}
+						turn = &repository.SessionTurn{SessionID: session.ID, Generation: generation, RequestFingerprint: fingerprint, InputHeadID: head.ID, ParentUUID: parent, SystemHash: input.SystemHash, Model: model, PromptHash: webPromptHash(text), Status: "pending"}
 						runErr = repository.SaveSessionTurn(turn)
 					}
 					if runErr == nil {
@@ -311,6 +311,15 @@ func sessionRequestFingerprint(model string, prompt Prompt, incoming []json.RawM
 	}
 	data, _ := json.Marshal(controls)
 	return hashSession(append(append([]byte(model+prompt.Session.ConfigHash+"messages-blocks-v2"), data...), marshalHistory(incoming)...))
+}
+
+// webPromptHash 对 JSON 真正传输的文本计算摘要。编码器会替换无效 UTF-8，
+// 不能用编码前的字节摘要核对网页中的提示，避免误判已接受轮次为不存在。
+func webPromptHash(text string) string {
+	encoded, _ := json.Marshal(text)
+	var transported string
+	_ = json.Unmarshal(encoded, &transported)
+	return hashSession([]byte(transported))
 }
 
 func sessionError(status int, format string, args ...any) error {

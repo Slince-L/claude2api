@@ -375,7 +375,14 @@ func TestSessionFlowRecoversUncertainTurn(t *testing.T) {
 	old := loadFlowSession(t, "A")
 	history = append(history, answer, flowUser("断流轮次"))
 	fixture.mode("accepted_disconnect")
-	if _, _, err := runFlow(t, flowPrompt("A", "system", "tools", history)); err == nil {
+	interruptedPrompt := flowPrompt("A", "system", "tools", history)
+	render := interruptedPrompt.Session.Render
+	interruptedPrompt.Session.Render = func(raw json.RawMessage) (string, error) {
+		text, err := render(raw)
+		// 模拟旧工具描述截断留下的坏字节；网页保存的是 JSON 编码后的替换字符。
+		return text + "\xff\xfe", err
+	}
+	if _, _, err := runFlow(t, interruptedPrompt); err == nil {
 		t.Fatal("缺少终止事件的网络流不能提交为成功")
 	}
 	afterFailure := loadFlowSession(t, "A")
