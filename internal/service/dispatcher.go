@@ -27,35 +27,61 @@ type accountClient struct {
 	deleteMu sync.Mutex
 }
 
-func clientFor(acct *repository.Account, proxy string) *accountClient {
-	key := SessionKey(acct)
+func clientFor(acct *repository.Account) *accountClient {
 	apiIndexLock.Lock()
 	defer apiIndexLock.Unlock()
 	client := apiClients[acct.Email]
-	if client == nil || client.sessionKey != key || client.proxy != proxy {
-		client = &accountClient{ClaudeAI: NewClaudeAI(key, proxy, acct.Email, acct.OrgUUID), sessionKey: key, proxy: proxy}
+	if client == nil {
+		client = &accountClient{}
 		apiClients[acct.Email] = client
 	}
 	return client
+}
+
+// configure 在账号锁内更新连接池；换出口不会生成另一把账号锁，也不会更换网页 chat。
+func (lease *accountClient) configure(acct *repository.Account) error {
+	current := repository.AccountByID(acct.ID)
+	if current == nil || SessionKey(current) == "" {
+		return errors.New("账号已不存在或缺少登录会话")
+	}
+	proxy, err := ResolveAccountEgress(current)
+	if err != nil {
+		return err
+	}
+	key := SessionKey(current)
+	if lease.ClaudeAI != nil && lease.sessionKey == key && lease.proxy == proxy {
+		return nil
+	}
+	client, err := NewClaudeAI(key, proxy, current.Email, current.OrgUUID)
+	if err != nil {
+		return err
+	}
+	if lease.ClaudeAI != nil {
+		lease.ClaudeAI.client.CloseIdleConnections()
+	}
+	lease.ClaudeAI, lease.sessionKey, lease.proxy, lease.ready = client, key, proxy, false
+	return nil
 }
 
 // pickAPIAccount 轮询可用账号。
 func pickAPIAccount(model string) *repository.Account {
 	accounts := repository.LoadAccounts()
 	usable := make([]repository.Account, 0, len(accounts))
-	active := map[string]bool{}
+	known := make(map[string]bool, len(accounts))
 	for i := range accounts {
-		if AccountUsable(&accounts[i]) {
-			active[accounts[i].Email] = true
-			if AccountSupportsModel(&accounts[i], model) {
-				usable = append(usable, accounts[i])
-			}
+		known[accounts[i].Email] = true
+		if AccountUsable(&accounts[i]) && AccountSupportsModel(&accounts[i], model) {
+			usable = append(usable, accounts[i])
 		}
 	}
 	apiIndexLock.Lock()
-	for email := range apiClients {
-		if !active[email] {
+	for email, lease := range apiClients {
+		if !known[email] && lease.TryLock() {
+			if lease.ClaudeAI != nil {
+				lease.ClaudeAI.client.CloseIdleConnections()
+			}
 			delete(apiClients, email)
+			lease.Unlock()
 		}
 	}
 	if len(usable) == 0 {
@@ -112,8 +138,12 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 		}
 		email := acct.Email
 		res.Account = email
-		lease := clientFor(acct, s.Proxy)
+		lease := clientFor(acct)
 		lease.Lock()
+		if err := lease.configure(acct); err != nil {
+			lease.Unlock()
+			return res, err
+		}
 		client := lease.ClaudeAI
 		client.requestContext = prompt.Context
 		if !lease.ready {
@@ -176,7 +206,7 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 		code, usage, err := client.SendMessage(email, convID, model, prompt, attachments, files, wrappedOnText)
 		// 对话成功后同步上游换发的 sessionKey（若有），让续期即时生效。
 		if err == nil {
-			persistSessionKey(email, client, SessionKey(acct))
+			persistSessionKey(email, client, lease.sessionKey)
 		}
 		res.StatusCode, res.Usage = code, usage
 		if code == 429 {

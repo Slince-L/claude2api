@@ -27,6 +27,7 @@ type PublicAccount struct {
 	CooldownUntil    *time.Time                `json:"cooldown_until,omitempty"`
 	LastError        string                    `json:"last_error,omitempty"`
 	Failures         int                       `json:"failures"`
+	EgressProxyID    uint                      `json:"egress_proxy_id"`
 }
 
 func SessionKey(account *repository.Account) string {
@@ -70,6 +71,7 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 		CooldownUntil:    account.CooldownUntil,
 		LastError:        account.LastError,
 		Failures:         account.Failures,
+		EgressProxyID:    account.EgressProxyID,
 	}
 }
 
@@ -125,9 +127,17 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 		return nil, false
 	}
 
-	client := NewClaudeAI(sessionKey, config.Get().Proxy, email)
-	info, err := client.GetUserInfo()
-	persistSessionKey(account.Email, client, sessionKey)
+	var info *UserInfo
+	proxy, err := ResolveAccountEgress(account)
+	if err == nil {
+		var client *ClaudeAI
+		client, err = NewClaudeAI(sessionKey, proxy, email)
+		if err == nil {
+			defer client.client.CloseIdleConnections()
+			info, err = client.GetUserInfo()
+			persistSessionKey(account.Email, client, sessionKey)
+		}
+	}
 	if repository.AccountByEmail(account.Email) == nil {
 		return nil, false
 	}

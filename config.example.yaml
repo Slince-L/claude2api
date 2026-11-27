@@ -1,4 +1,7 @@
 proxy: ""                    # 出口代理
+session_enabled: true        # Messages 持久续聊
+session_concurrency: 4       # 持久会话全局生成槽位，同账号仍串行
+simulate_prompt_cache: false # 本地缓存估算，不代表 Claude.ai 上游缓存或计费
 web_host: 0.0.0.0          # 服务监听地址
 web_uc_host: localhost       # Artifacts 沙箱 Host 这里反代要两个域名，和主域名不同
 admin_password: ""           # 管理密码；留空则首次启动自动生成随机密码并写回本文件

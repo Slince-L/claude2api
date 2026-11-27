@@ -14,7 +14,10 @@ import (
 // LatestSessionKey 应从 jar 里读出上游换发后的新 sessionKey。
 // 上游确实会在 Set-Cookie 里轮换 sessionKey，这就是续期机制的钩子。
 func TestLatestSessionKeyReadsFromJar(t *testing.T) {
-	client := NewClaudeAI("old-key", "", "user@example.com")
+	client, err := NewClaudeAI("old-key", "", "user@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 初始状态：jar 里就是初始 key，无变化
 	latest, changed := client.LatestSessionKey("old-key")

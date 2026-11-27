@@ -11,7 +11,10 @@ func testClaude(t *testing.T) *ClaudeAI {
 	if key == "" {
 		t.Skip("set CLAUDE_SESSION_KEY to run upstream integration tests")
 	}
-	client := NewClaudeAI(key, os.Getenv("CLAUDE_PROXY"), key)
+	client, err := NewClaudeAI(key, os.Getenv("CLAUDE_PROXY"), key)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := client.WarmUp(); err != nil {
 		t.Fatalf("WarmUp 失败: %v", err)
 	}

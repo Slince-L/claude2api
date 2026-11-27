@@ -1156,6 +1156,13 @@ button.model-pill:hover {
 }
 .version-dialog { width: 780px; max-height: 85vh; overflow: hidden; border: 0; border-radius: 12px; background: #fffefa; box-shadow: 0 16px 60px rgb(31 30 28 / 18%); }
 .version-dialog:not([open]) { display: none; }
+.egress-dialog { width: 460px; padding: 0; color: var(--fg); }
+.egress-dialog::backdrop { background: rgb(31 30 28 / 42%); }
+.egress-dialog .modal-title { overflow-wrap: anywhere; }
+.egress-dialog .modal-body { margin: 0; padding: 18px 22px; }
+.egress-fields { display: grid; gap: 12px; }
+.egress-fields .field { min-width: 0; }
+.act-egress { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .version-dialog::backdrop { background: rgb(31 30 28 / 42%); }
 body:has(.version-dialog[open]) { overflow: hidden; }
 .version-dialog .modal-head { flex: none; border-bottom: 0; padding: 22px 24px 14px; }

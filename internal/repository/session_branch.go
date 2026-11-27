@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"time"
 
 	"gorm.io/gorm"
@@ -20,7 +19,7 @@ type SessionNode struct {
 	SessionID uint            `json:"session_id" gorm:"uniqueIndex:idx_session_node_message;index;not null"`
 	ParentID  uint            `json:"parent_id" gorm:"uniqueIndex:idx_session_node_message;not null"`
 	Depth     int             `json:"depth"`
-	Message   json.RawMessage `json:"-" gorm:"type:text"`
+	Message   json.RawMessage `json:"-" gorm:"type:text;serializer:json"`
 	Hash      string          `json:"hash" gorm:"uniqueIndex:idx_session_node_message;not null"`
 	ChainHash string          `json:"chain_hash" gorm:"index"`
 	CreatedAt time.Time       `json:"created_at"`
@@ -55,7 +54,7 @@ type SessionTurn struct {
 	Detached           bool            `json:"detached" gorm:"not null;default:false"`
 	PromptHash         string          `json:"-"`
 	ReplayOutput       string          `json:"-" gorm:"type:text"`
-	Usage              json.RawMessage `json:"-" gorm:"type:text"`
+	Usage              json.RawMessage `json:"-" gorm:"type:text;serializer:json"`
 	StopReason         string          `json:"stop_reason"`
 	LastError          string          `json:"last_error"`
 	CreatedAt          time.Time       `json:"created_at"`
@@ -72,6 +71,7 @@ func AppendSessionHistory(sessionID, parentID uint, messages []json.RawMessage) 
 	if sessionID == 0 {
 		return head, errors.New("缺少消息所属会话")
 	}
+	var growth int64
 	err = db.Transaction(func(tx *gorm.DB) error {
 		if parentID != 0 {
 			var parent SessionNode
@@ -86,14 +86,28 @@ func AppendSessionHistory(sessionID, parentID uint, messages []json.RawMessage) 
 				return err
 			}
 			node := SessionNode{SessionID: sessionID, ParentID: head.ID, Depth: head.Depth + 1, Message: canonical, Hash: hash, ChainHash: sessionDigest(head.ChainHash + ":" + hash)}
-			if err := tx.Where("session_id = ? AND parent_id = ? AND hash = ?", sessionID, head.ID, hash).FirstOrCreate(&node).Error; err != nil {
-				return err
+			result := tx.Where("session_id = ? AND parent_id = ? AND hash = ?", sessionID, head.ID, hash).FirstOrCreate(&node)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected > 0 {
+				growth += int64(len(canonical))
 			}
 			head = SessionHistoryHead{ID: node.ID, Depth: node.Depth, ChainHash: node.ChainHash}
 		}
 		return nil
 	})
+	if err == nil {
+		sessionStorageGrowth.Add(growth)
+	}
 	return head, err
+}
+
+// LoadSessionMessage 只取当前会话的一个消息节点，用于重用已交付的工具标识。
+func LoadSessionMessage(sessionID, id uint) (json.RawMessage, error) {
+	var node SessionNode
+	err := db.Select("message").Where("id = ? AND session_id = ?", id, sessionID).Take(&node).Error
+	return node.Message, err
 }
 
 // LoadSessionHistory 沿父链加载一个分支的规范消息，不读取其他分支。
@@ -118,7 +132,8 @@ func SaveSessionTurn(turn *SessionTurn) error {
 	if turn == nil || turn.SessionID == 0 || turn.Generation <= 0 {
 		return errors.New("缺少轮次所属会话或绑定代数")
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
+	var previousSize int64
+	err := db.Transaction(func(tx *gorm.DB) error {
 		for _, boundary := range []struct {
 			id    uint
 			depth *int
@@ -135,13 +150,21 @@ func SaveSessionTurn(turn *SessionTurn) error {
 			*boundary.depth, *boundary.hash = node.Depth, node.ChainHash
 		}
 		if turn.ID != 0 {
-			var existing SessionTurn
-			if err := tx.Select("id").Where("id = ? AND session_id = ? AND generation = ?", turn.ID, turn.SessionID, turn.Generation).First(&existing).Error; err != nil {
+			var existing struct {
+				PayloadSize int64
+			}
+			lengths := payloadLengthSQL("replay_output") + "+" + payloadLengthSQL("usage")
+			if err := tx.Model(&SessionTurn{}).Select(lengths+" AS payload_size").Where("id = ? AND session_id = ? AND generation = ?", turn.ID, turn.SessionID, turn.Generation).Take(&existing).Error; err != nil {
 				return fmt.Errorf("轮次所属绑定不一致: %w", err)
 			}
+			previousSize = existing.PayloadSize
 		}
 		return tx.Save(turn).Error
 	})
+	if err == nil {
+		sessionStorageGrowth.Add(max(0, int64(len(turn.ReplayOutput)+len(turn.Usage))-previousSize))
+	}
+	return err
 }
 
 // FindSessionTurn 读取指定绑定代数中同指纹的最近轮次，状态由调用方决定重放或核对。
@@ -156,7 +179,62 @@ func FindSessionTurn(sessionID uint, generation int, fingerprint string) (*Sessi
 
 // FindMatchingTurns 返回本轮历史前缀命中的已完成检查点，优先最长前缀但保留同长候选供调用方消歧。
 func FindMatchingTurns(sessionID uint, generation int, messages []json.RawMessage, systemHash, model string) ([]SessionTurn, error) {
-	prefixes := map[string]bool{}
+	hashes, err := sessionPrefixHashes(messages)
+	if err != nil {
+		return nil, err
+	}
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	encoded, _ := json.Marshal(hashes)
+	var matches []SessionTurn
+	// 只加载续聊所需的检查点，不再把多轮重放正文带出数据库。
+	err = db.Select("id", "output_head_id", "output_depth", "assistant_uuid").
+		Where("session_id = ? AND generation = ? AND status = ? AND detached = ? AND system_hash = ? AND model = ?", sessionID, generation, "completed", false, systemHash, model).
+		Where("assistant_uuid <> '' AND "+matchHistoryPrefixSQL(), string(encoded)).
+		Order("output_depth DESC, id DESC").Find(&matches).Error
+	return matches, err
+}
+
+// FindInferredSession 只使用已交付的完整历史边界，绝不因首条用户消息相同而合并两个聊天。
+func FindInferredSession(scope string, messages []json.RawMessage, now time.Time) (clientID string, ambiguous bool, err error) {
+	if scope == "" || len(messages) < 2 {
+		return "", false, nil
+	}
+	hashes, err := sessionPrefixHashes(messages[:len(messages)-1])
+	if err != nil {
+		return "", false, err
+	}
+	encoded, _ := json.Marshal(hashes)
+	var matches []struct {
+		ClientSessionID string
+		Depth           int
+	}
+	err = db.Table("conversation_sessions AS s").
+		Select("s.client_session_id, MAX(t.output_depth) AS depth").
+		Joins("JOIN session_turns AS t ON t.session_id = s.id AND t.generation = s.generation").
+		Where("s.inference_scope = ? AND s.expires_at > ? AND s.state NOT IN ?", scope, now, []string{"expired", "closed"}).
+		Where("t.status = ? AND t.assistant_uuid <> '' AND "+matchHistoryPrefixSQL(), "completed", string(encoded)).
+		Group("s.id, s.client_session_id").Order("depth DESC").Limit(2).Scan(&matches).Error
+	if err != nil || len(matches) == 0 {
+		return "", false, err
+	}
+	if len(matches) == 2 && matches[0].Depth == matches[1].Depth {
+		return "", true, nil
+	}
+	return matches[0].ClientSessionID, false, nil
+}
+
+// 长历史也只绑定一个参数，避免碰到不同数据库的绑定参数上限。
+func matchHistoryPrefixSQL() string {
+	if DatabaseDriver() == "postgres" {
+		return "output_chain_hash IN (SELECT jsonb_array_elements_text(CAST(? AS jsonb)))"
+	}
+	return "output_chain_hash IN (SELECT value FROM json_each(?))"
+}
+
+func sessionPrefixHashes(messages []json.RawMessage) ([]string, error) {
+	hashes := make([]string, 0, len(messages))
 	chain := ""
 	for _, message := range messages {
 		_, hash, err := sessionMessageHash(message)
@@ -164,26 +242,9 @@ func FindMatchingTurns(sessionID uint, generation int, messages []json.RawMessag
 			return nil, err
 		}
 		chain = sessionDigest(chain + ":" + hash)
-		prefixes[chain] = true
+		hashes = append(hashes, chain)
 	}
-	var candidates []SessionTurn
-	// 一条会话的检查点通常只有数百条；按会话及代数有界读取，避免为长历史拼接超长 SQL 参数列表。
-	if err := db.Where("session_id = ? AND generation = ? AND status = ? AND detached = ? AND system_hash = ? AND model = ? AND output_depth <= ?", sessionID, generation, "completed", false, systemHash, model, len(messages)).Find(&candidates).Error; err != nil {
-		return nil, err
-	}
-	matches := []SessionTurn{}
-	for _, candidate := range candidates {
-		if candidate.AssistantUUID != "" && prefixes[candidate.OutputChainHash] {
-			matches = append(matches, candidate)
-		}
-	}
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].OutputDepth == matches[j].OutputDepth {
-			return matches[i].ID > matches[j].ID
-		}
-		return matches[i].OutputDepth > matches[j].OutputDepth
-	})
-	return matches, nil
+	return hashes, nil
 }
 
 // ListPendingSessionTurns 只读取当前绑定代数中尚需核对的轮次，拒绝与完成结果不混入。

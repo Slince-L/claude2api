@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -257,6 +258,77 @@ func TestSessionFlowStableBindingAndBranches(t *testing.T) {
 	current := loadFlowSession(t, "A")
 	if current.Generation != 1 || current.MigrationCount != 0 {
 		t.Fatalf("正常对话错误增长了重建或迁移计数：%+v", current)
+	}
+}
+
+func TestCompletedToolReplayPreservesDeliveredCheckpoint(t *testing.T) {
+	fixture := newSessionFlowFixture(t)
+	history := []json.RawMessage{flowUser("请读取文件")}
+	initial := flowPrompt("replay-tools", "system", "read", history)
+	result, text, err := runFlow(t, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered := json.RawMessage(`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_first_delivery","name":"read","input":{}}]}`)
+	finishFlow(t, result, text, delivered)
+	retry := flowPrompt("replay-tools", "system", "read", history)
+	result, text, err = runFlow(t, retry)
+	if err != nil || !result.Replayed || len(retry.Session.ReplayToolIDs) != 1 || retry.Session.ReplayToolIDs[0] != "toolu_first_delivery" {
+		t.Fatalf("重试需要复用首次交付的工具标识：%v，%v", retry.Session.ReplayToolIDs, err)
+	}
+	finishFlow(t, result, text, flowAssistant("重放不能覆盖原检查点"))
+	history = append(history, delivered, json.RawMessage(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_first_delivery","content":"文件结果"}]}`))
+	result, text, err = runFlow(t, flowPrompt("replay-tools", "system", "read", history))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishFlow(t, result, text, flowAssistant(text))
+	requests, creates, _ := fixture.snapshot()
+	if len(requests) != 2 || creates != 1 || requests[1].Parent != requests[0].Assistant {
+		t.Fatalf("重放后的工具结果应该从原检查点续接：%+v", requests)
+	}
+}
+
+func TestImplicitSessionAddsOnlyNewTurn(t *testing.T) {
+	fixture := newSessionFlowFixture(t)
+	run := func(scope, visible string, messages ...json.RawMessage) (string, string) {
+		t.Helper()
+		prompt := flowPrompt("", "system-v1", "", messages)
+		prompt.Session.InferenceScope = scope
+		result, text, err := runFlow(t, prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if visible == "" {
+			visible = text
+		}
+		finishFlow(t, result, text, flowAssistant(visible))
+		return prompt.Session.ClientID, visible
+	}
+	firstID, firstAnswer := run("verified-owner-one", "", flowUser("消息 A 原文"))
+	secondID, _ := run("verified-owner-one", "", flowUser("消息 A 原文"), flowAssistant(firstAnswer), flowUser("消息 B 新增"))
+	requests, creates, _ := fixture.snapshot()
+	if firstID != secondID || creates != 1 || len(requests) != 2 || requests[0].Conversation != requests[1].Conversation || requests[1].Parent != requests[0].Assistant {
+		t.Fatalf("两轮未复用同一个网页 chat：建 chat=%d，请求=%+v", creates, requests)
+	}
+	if !strings.Contains(requests[1].Prompt, "消息 B 新增") || strings.Contains(requests[1].Prompt, "消息 A 原文") || strings.Contains(requests[1].Prompt, firstAnswer) {
+		t.Fatalf("第二轮没有只发送新增输入：%s", requests[1].Prompt)
+	}
+	if id, _ := run("verified-owner-two", "", flowUser("消息 A 原文"), flowAssistant(firstAnswer), flowUser("消息 B 新增")); id == firstID {
+		t.Fatal("不同调用者不能复用历史对应的网页 chat")
+	}
+	if id, _ := run("verified-owner-one", firstAnswer, flowUser("消息 A 原文")); id == firstID {
+		t.Fatal("相同首句不得合并两个独立聊天")
+	}
+	ambiguous := flowPrompt("", "system-v1", "", []json.RawMessage{flowUser("消息 A 原文"), flowAssistant(firstAnswer), flowUser("第三条另问")})
+	ambiguous.Session.InferenceScope = "verified-owner-one"
+	_, _, err := runFlow(t, ambiguous)
+	var status *CompletionError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusConflict {
+		t.Fatalf("无法消歧时应提示，而不是随意选择 chat：%v", err)
+	}
+	if _, creates, _ := fixture.snapshot(); creates != 3 {
+		t.Fatalf("有歧义的请求不应操作网页：建 chat=%d", creates)
 	}
 }
 

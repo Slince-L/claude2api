@@ -85,7 +85,11 @@ func importAccounts(items []string) <-chan importResult {
 			wg.Go(func() {
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				client := service.NewClaudeAI(key, config.Get().Proxy, key)
+				client, err := service.NewClaudeAI(key, config.Get().Proxy, key)
+				if err != nil {
+					results <- importResult{err: err.Error()}
+					return
+				}
 				info, err := client.GetUserInfo()
 				if err != nil || info == nil || info.Email == "" {
 					slog.Warn("[导入] 查询账号信息失败", "err", err)

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"claude2api/internal/config"
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
 
@@ -77,6 +78,10 @@ func AnthropicMessages(c *gin.Context) {
 	if err := attachAnthropicSession(c, req, &prompt); err != nil {
 		apiError(c, 400, err.Error())
 		return
+	}
+	prompt.SimulatePromptCache = config.Get().SimulatePromptCache && prompt.CacheScope != ""
+	if prompt.SimulatePromptCache {
+		c.Header("X-Claude2API-Cache-Usage", "simulated")
 	}
 	if prompt.Session != nil {
 		defer func() {
@@ -217,7 +222,7 @@ func anthropicNonStream(c *gin.Context, model string, prompt service.Prompt) {
 		"content":       output.blocks,
 		"stop_reason":   "end_turn",
 		"stop_sequence": nil,
-		"usage":         gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens},
+		"usage":         anthropicUsage(usage, prompt.SimulatePromptCache),
 	})
 }
 
@@ -233,17 +238,18 @@ type messageStream struct {
 	pingCount     int
 }
 
-func newMessageStream(c *gin.Context, model string) *messageStream {
+func newMessageStream(c *gin.Context, model string, simulateCache bool) *messageStream {
 	writer := newSSE(c)
 	stream := &messageStream{sseWriter: writer, startedAt: time.Now()}
 	// 所有Messages事件走局部串行出口；直接绑定writer.event会绕过心跳写锁。
 	stream.messageOutput = newMessageOutput(stream.event)
+	stream.messageOutput.simulateCache = simulateCache
 	stream.event("message_start", gin.H{
 		"type": "message_start",
 		"message": gin.H{
 			"id": "msg_" + shortID(), "type": "message", "role": "assistant", "model": model,
 			"content": []any{}, "stop_reason": nil,
-			"usage": gin.H{"input_tokens": 0, "output_tokens": 0},
+			"usage": anthropicUsage(repository.TextUsage{}, simulateCache),
 		},
 	})
 	return stream
@@ -251,12 +257,13 @@ func newMessageStream(c *gin.Context, model string) *messageStream {
 
 // messageOutput 同时组装实际交付内容和流式事件，避免流/非流、持久历史分别解析后产生分歧。
 type messageOutput struct {
-	blocks    []gin.H
-	index     int
-	toolIndex int
-	opened    bool
-	inputJSON strings.Builder
-	emit      func(string, any)
+	blocks        []gin.H
+	index         int
+	toolIndex     int
+	opened        bool
+	inputJSON     strings.Builder
+	emit          func(string, any)
+	simulateCache bool
 }
 
 func newMessageOutput(emit func(string, any)) *messageOutput {
@@ -311,9 +318,19 @@ func (output *messageOutput) close() {
 func (output *messageOutput) stop(reason string, usage repository.TextUsage) {
 	output.send("message_delta", gin.H{
 		"type": "message_delta", "delta": gin.H{"stop_reason": reason, "stop_sequence": nil},
-		"usage": gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens},
+		"usage": anthropicUsage(usage, output.simulateCache),
 	})
 	output.send("message_stop", gin.H{"type": "message_stop"})
+}
+
+func anthropicUsage(usage repository.TextUsage, simulateCache bool) gin.H {
+	result := gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens}
+	if simulateCache {
+		result["cache_creation_input_tokens"] = usage.CacheCreationInputTokens
+		result["cache_read_input_tokens"] = usage.CacheReadInputTokens
+		result["input_tokens"] = max(0, usage.InputTokens-usage.CacheCreationInputTokens-usage.CacheReadInputTokens)
+	}
+	return result
 }
 
 func (output *messageOutput) assistant() json.RawMessage {
@@ -381,7 +398,7 @@ func anthropicStream(c *gin.Context, model string, prompt service.Prompt) {
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 	prompt.Context = ctx
-	stream := newMessageStream(c, model)
+	stream := newMessageStream(c, model, prompt.SimulatePromptCache)
 	stopHeartbeat := stream.startHeartbeat(ctx, cancel, messageHeartbeatInterval)
 	defer stopHeartbeat()
 	var resultErr error
@@ -426,7 +443,7 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 		"content":       output.blocks,
 		"stop_reason":   stop,
 		"stop_sequence": nil,
-		"usage":         gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens},
+		"usage":         anthropicUsage(usage, prompt.SimulatePromptCache),
 	})
 }
 
@@ -435,7 +452,7 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 	prompt.Context = ctx
-	stream := newMessageStream(c, model)
+	stream := newMessageStream(c, model, prompt.SimulatePromptCache)
 	stopHeartbeat := stream.startHeartbeat(ctx, cancel, messageHeartbeatInterval)
 	defer stopHeartbeat()
 	var resultErr error

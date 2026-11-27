@@ -188,19 +188,24 @@ func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt)
 
 func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, output string, res service.CompletionResult, err error, start time.Time, firstTokenMs int64, delivery ...func() json.RawMessage) (repository.TextUsage, error) {
 	var finishErr error
+	var assistant json.RawMessage
 	if res.Finish != nil {
-		var assistant json.RawMessage
 		if len(delivery) > 0 && delivery[0] != nil {
 			// 会话保存必须使用协议层实际交付的有序内容，保留文字、工具和空白。
 			assistant = delivery[0]()
 		} else {
 			assistant = deliveredAssistant(prompt, output)
 		}
-		// Messages交付快照先停止并等待心跳，保证写入错误不会在此检查后被遗漏。
-		if err == nil && endpoint == "messages" && prompt.Context != nil && prompt.Context.Err() != nil {
-			err = prompt.Context.Err()
-			finishErr = err
-		}
+	}
+	// 交付快照已停止并等待心跳；未生成完整结果的请求不登记缓存断点。
+	if err == nil && endpoint == "messages" && prompt.Context != nil && prompt.Context.Err() != nil {
+		err = prompt.Context.Err()
+		finishErr = err
+	}
+	if err == nil && endpoint == "messages" && prompt.SimulatePromptCache && !res.Replayed && res.Usage != nil && res.Usage.Success {
+		meterPromptCache(model, prompt, &res.Usage.TextUsage)
+	}
+	if res.Finish != nil {
 		if commitErr := res.Finish(assistant, output, err); commitErr != nil {
 			finishErr = commitErr
 			slog.Error("[会话] 保存本轮结果失败", "err", commitErr)
@@ -234,6 +239,7 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 		Endpoint:         endpoint, Model: model, Account: res.Account, Stream: stream,
 		Success: record.Success, StatusCode: res.StatusCode,
 		InputTokens: record.InputTokens, OutputTokens: record.OutputTokens, ThinkingTokens: &record.ThinkingTokens,
+		CacheCreationInputTokens: record.CacheCreationInputTokens, CacheReadInputTokens: record.CacheReadInputTokens, CacheUsageSource: record.CacheUsageSource,
 		DurationMs: durationMs, FirstTokenMs: firstTokenMs,
 	}
 	if generationMs := durationMs - firstTokenMs; generationMs > 0 {

@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -14,11 +13,26 @@ import (
 	"claude2api/internal/repository"
 )
 
-// 启动时只恢复未确认状态；过期清理由单个有界任务执行。
+// 启动时恢复未确认状态和校准容量；容量校准与过期清理互不阻塞。
 func StartSessionMaintenance() {
 	if err := repository.RecoverPendingSessions(); err != nil {
 		slog.Error("[会话] 恢复在途状态未完成", "err", err)
 	}
+	refresh := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := refreshSessionCapacity(ctx, true); err != nil {
+			slog.Warn("[会话] 容量校准稍后重试", "err", err)
+		}
+	}
+	refresh()
+	go func() {
+		timer := time.NewTicker(sessionCapacityInterval)
+		defer timer.Stop()
+		for range timer.C {
+			refresh()
+		}
+	}()
 	go func() {
 		timer := time.NewTicker(10 * time.Minute)
 		defer timer.Stop()
@@ -30,29 +44,6 @@ func StartSessionMaintenance() {
 	}()
 }
 
-func checkSessionCapacity(additional int64) error {
-	stored, err := repository.SessionStorageBytes()
-	if err != nil {
-		return err
-	}
-	root := filepath.Join(config.DataDir(), "attachments")
-	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() {
-			if info, e := entry.Info(); e == nil {
-				stored += info.Size()
-			}
-		}
-		return nil
-	})
-	if stored+additional > int64(config.Get().StorageLimitMB)*1024*1024 {
-		return fmt.Errorf("会话存储接近容量限制，请清理过期会话或增加容量")
-	}
-	if free, err := availableSessionDisk(config.DataDir()); err == nil && free < 1024*1024*1024 {
-		return fmt.Errorf("服务器剩余磁盘不足 1GB，请先释放空间")
-	}
-	return nil
-}
-
 func cleanupSessions() error {
 	expired, err := repository.ListExpiredSessions(time.Now().UTC(), 10)
 	if err != nil {
@@ -60,7 +51,7 @@ func cleanupSessions() error {
 	}
 	for _, session := range expired {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		release, err := acquireSession(ctx, session.Scope+":"+session.UserID+":"+session.ClientSessionID)
+		release, err := acquireSession(ctx, sessionLockKey(session.Scope, session.UserID, session.ClientSessionID))
 		cancel()
 		if err != nil {
 			continue
@@ -87,8 +78,12 @@ func cleanupSessions() error {
 				if account.ID != version.AccountID || version.ConversationUUID == "" || SessionKey(&account) == "" || account.Status == "expired" {
 					continue
 				}
-				lease := clientFor(&account, config.Get().Proxy)
+				lease := clientFor(&account)
 				if !lease.TryLock() {
+					continue
+				}
+				if err := lease.configure(&account); err != nil {
+					lease.Unlock()
 					continue
 				}
 				deleteCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)

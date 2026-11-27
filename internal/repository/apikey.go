@@ -68,7 +68,7 @@ func ValidateAPIKey(value string) bool {
 		return false
 	}
 	var cnt int64
-	if err := db.Model(&APIKey{}).Where("key = ? AND enabled = 1", value).Count(&cnt).Error; err != nil {
+	if err := db.Model(&APIKey{}).Where("key = ? AND enabled = ?", value, true).Count(&cnt).Error; err != nil {
 		return false
 	}
 	return cnt > 0

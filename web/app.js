@@ -72,7 +72,7 @@ function initAdmin(initialPage = "overview", currentRole = "admin") {
   const adminRoot = document.querySelector(".view-admin");
   const $ = (sel) => adminRoot.querySelector(sel);
 
-  for (const select of adminRoot.querySelectorAll("select")) {
+  for (const select of adminRoot.querySelectorAll("select:not([data-native-select])")) {
     if (!select.tomselect) new TomSelect(select, {
       controlInput: null,
       copyClassesToDropdown: false,
@@ -101,6 +101,8 @@ const CONFIG_FIELDS = [
   "session_retention_hours",
   "session_queue_timeout_seconds",
   "session_queue_limit",
+  "session_concurrency",
+  "simulate_prompt_cache",
   "request_timeout_seconds",
   "session_storage_limit_mb",
 ];
@@ -113,10 +115,12 @@ const CONFIG_DEFAULTS = {
   detailed_api_log: false,
   status_check_interval_seconds: 21600,
   remove_invalid_account: false,
-  session_enabled: false,
+  session_enabled: true,
   session_retention_hours: 168,
   session_queue_timeout_seconds: 30,
   session_queue_limit: 8,
+  session_concurrency: 4,
+  simulate_prompt_cache: false,
   request_timeout_seconds: 300,
   session_storage_limit_mb: 512,
 };
@@ -291,12 +295,12 @@ function renderTable() {
   const rows = filteredAccounts();
 
   if (!ACCOUNTS.length) {
-    body.innerHTML = `<tr><td colspan="10" class="empty">暂无账号</td></tr>`;
+    body.innerHTML = `<tr><td colspan="11" class="empty">暂无账号</td></tr>`;
     $("#pager").innerHTML = "";
     return;
   }
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="10" class="empty">没有符合条件的账号</td></tr>`;
+    body.innerHTML = `<tr><td colspan="11" class="empty">没有符合条件的账号</td></tr>`;
     $("#pager").innerHTML = "";
     return;
   }
@@ -312,6 +316,7 @@ function renderTable() {
       <td class="mono">${esc(a.email)}</td>
       <td class="account-state-cell">${statusBadge(statusOf(a))}${statusOf(a) === "cooldown" ? `<small>至 ${esc(fmtTime(a.cooldown_until))}</small>` : ""}${a.last_error ? `<small class="account-state-reason" title="${esc(a.last_error)}">${esc(a.last_error)}</small>` : ""}</td>
       <td><span class="account-plan" title="${esc(a.subscription_plan)}">${esc(accountPlanText(a.subscription_plan))}</span></td>
+      <td><button type="button" class="btn-sm act-egress" aria-label="设置 ${esc(a.email)} 的出口">${esc(egress.label(a.egress_proxy_id))}</button></td>
       <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "5h")}</td>
       <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "7d")}</td>
       <td class="mono">${esc(fmtTime(a.created_at) || "—")}</td>
@@ -368,7 +373,7 @@ function rerender() {
 
 async function loadAccounts() {
   try {
-    const data = await api("/api/accounts");
+    const [data] = await Promise.all([api("/api/accounts"), egress.load().catch(() => {})]);
     ACCOUNTS = data.accounts || [];
     rerender();
   } catch (e) {
@@ -584,7 +589,8 @@ async function openDetail(email) {
     const query = new URLSearchParams({ account: email, days: 0, group: "model", offset: 0, limit: 10, timezone_offset: new Date().getTimezoneOffset() });
     const { usage } = await api(`/api/usage?${query}`);
     const stats = usage.summary;
-    rows.push(["累计对话", stats.requests.toLocaleString("zh-CN")], ["输入 Token（估算）", stats.input_tokens.toLocaleString("zh-CN")], ["回答与工具（估算）", stats.output_tokens.toLocaleString("zh-CN")], ["可见思考（估算）", stats.thinking_tokens.toLocaleString("zh-CN")], ["缓存用量", "未提供"]);
+    rows.push(["累计对话", stats.requests.toLocaleString("zh-CN")], ["输入 Token（估算）", stats.input_tokens.toLocaleString("zh-CN")], ["回答与工具（估算）", stats.output_tokens.toLocaleString("zh-CN")], ["可见思考（估算）", stats.thinking_tokens.toLocaleString("zh-CN")]);
+    if (stats.cache_read_input_tokens || stats.cache_creation_input_tokens) rows.push(["缓存（模拟）", `读取 ${Number(stats.cache_read_input_tokens || 0).toLocaleString("zh-CN")} · 创建 ${Number(stats.cache_creation_input_tokens || 0).toLocaleString("zh-CN")}`]);
   } catch (error) {
     rows.push(["累计用量", `读取失败：${error.message}`]);
   }
@@ -836,6 +842,7 @@ function switchPage(name) {
   if (name === "api") $("#api-base").textContent = window.location.origin;
   if (name === "chat") loadChatModels();
   if (name === "accounts") refreshAccountsPage();
+  if (name === "egress") egress.load().catch((error) => showMsg(error.message, "err"));
   if (name === "overview") overview.load();
   if (name === "pool") pool.load();
   if (name === "system") loadConfig();
@@ -1034,7 +1041,7 @@ async function showLogDetail(id) {
         ${logMeta("结果", `${l.success ? "成功" : "失败"} · HTTP ${l.status_code || "—"}`, fmtTime(l.created_at))}
         ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} 首字`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
-        ${logMeta("用量来源", "可见文本估算", "缓存用量未提供")}
+        ${logMeta("用量来源", "本地估算", l.cache_usage_source === "simulated" ? `缓存模拟：读取 ${l.cache_read_input_tokens} · 创建 ${l.cache_creation_input_tokens}` : "")}
       </div>
       ${l.error ? `<div class="log-error-box"><b>请求错误</b><span>${esc(l.error)}</span></div>` : ""}
       <section class="log-detail-section"><div class="log-section-head"><div><small>REQUEST</small><h3>请求消息</h3></div><span>${l.input_tokens || 0} 估算 Token</span></div>${renderLogRequest(l.request)}</section>
@@ -1325,6 +1332,7 @@ $("#acc-body").addEventListener("click", (e) => {
   if (e.target.classList.contains("act-refresh"))
     refreshAccount(email, e.target);
   else if (e.target.classList.contains("act-detail")) openDetail(email);
+  else if (e.target.classList.contains("act-egress")) egress.assign(ACCOUNTS.find((account) => account.email === email));
   else if (e.target.classList.contains("act-del")) deleteOne(email);
   else if (e.target.classList.contains("act-state")) setAccountDisabled(email, e.target);
 });
@@ -1332,6 +1340,7 @@ $("#acc-body").addEventListener("click", (e) => {
 const overview = initOverview($("#page-overview"), api, showMsg);
 const pool = initPool($("#page-pool"));
 const sessions = initSessionAdmin($("#page-sessions"), api, showMsg, confirmDialog);
+const egress = initEgressAdmin(api, showMsg, confirmDialog, loadAccounts);
 if (currentRole !== "admin") {
   adminRoot
     .querySelectorAll('.nav-item:not([data-page="pool"])')

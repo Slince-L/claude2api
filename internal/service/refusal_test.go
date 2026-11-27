@@ -41,7 +41,10 @@ func TestCompletionStopReason(t *testing.T) {
 
 func refusalFixtureClient(t *testing.T, address string) *ClaudeAI {
 	t.Helper()
-	client := NewClaudeAI("fixture-session", "", "fixture", "fixture-org")
+	client, err := NewClaudeAI("fixture-session", "", "fixture", "fixture-org")
+	if err != nil {
+		t.Fatal(err)
+	}
 	target, err := url.Parse(address)
 	if err != nil {
 		t.Fatal(err)

@@ -16,16 +16,32 @@
 
 ## 快速开始
 
-Docker Compose 一键部署
+在当前项目目录首次部署时，Docker Compose 默认使用 PostgreSQL，数据库只在 Compose 网络内开放。正在从 SQLite 升级的实例请按下方步骤先导入，不要直接启动新网关。
 
 ```bash
-git clone https://github.com/JeffYu55/claude2api.git
-cd claude2api
-cp config.example.yaml config.yaml
-docker compose up -d
+test -e config.yaml || cp config.example.yaml config.yaml
+mkdir -p secrets
+(umask 077; test -s secrets/postgres_password.txt || openssl rand -hex 32 > secrets/postgres_password.txt)
+docker compose up -d --build
 ```
 
 `config.example.yaml` 的 `admin_password` 为空。首次启动时程序会生成随机管理密码，写入 `config.yaml` 并在启动日志中打印一次；请从日志或配置文件取用，不要沿用任何示例口令。镜像站与 artifact 沙箱需要两个不同域名，`web_uc_host` 未配置时按 `uc.<主域名>` 处理。
+
+### 从 SQLite 迁到 PostgreSQL
+
+1. 停止旧网关，备份 `config.yaml` 和整个 `data` 目录。保留 `data/app.db`、同目录仍存在的 `-wal`/`-shm` 文件及 `data/attachments`，不要单独替换数据库文件。按上面的方式创建数据库密码文件，但先不要启动网关。
+2. 启动新的、没有业务数据的 PostgreSQL，构建本分支镜像后执行导入。导入只读 SQLite、在一个事务内写入 PostgreSQL，并逐表核对行数、保留主键。失败会回滚；工具拒绝覆盖已有业务数据。
+
+   ```bash
+   docker compose up -d --wait postgres
+   docker compose build claude2api
+   docker compose run --rm --no-deps claude2api ./claude2api migrate-sqlite --source /app/data/app.db
+   docker compose up -d claude2api
+   ```
+
+3. 检查账号、密钥、出口、会话和用量，再恢复对外流量。迁移不移动附件，新的网关仍挂载原 `data` 目录。切换后若回退，先停新网关；保留的 SQLite 只含切换前的数据，**不包含 PostgreSQL 上产生的新数据**。
+
+二进制部署通过环境变量 `CLAUDE2API_DATABASE_URL` 设置 PostgreSQL 连接 URL，可用 `CLAUDE2API_DATABASE_PASSWORD_FILE` 单独传入密码文件。迁移命令为 `claude2api migrate-sqlite --source <旧库路径>`。外部数据库建议使用校验服务器证书的连接配置。没有设置数据库环境变量的二进制，或 `docker-compose.local.yml`，继续使用原 SQLite，供开发和回退；已配置的 PostgreSQL 启动失败不会自动切到 SQLite。当前账号锁和会话锁仍在进程内，只允许一个网关使用同一数据库 schema。使用直连或保留同一数据库会话的连接方式，不要使用事务级连接池。持有独占锁的连接中断后，网关退出，由容器或服务管理器重新启动。
 
 ## 版本与更新提示
 
@@ -62,6 +78,12 @@ GitHub 图标使用[官方品牌资源](https://brand.github.com/foundations/log
 - **数据概览**：按日期查看估算 Token 趋势、请求成功率、首字时间、调用来源、模型及账号用量，以及近 180 天请求活跃度。
 - **运行时配置**：可在后台调整出口代理、重试次数、长上下文阈值、会话清理、账号巡检和详细日志等设置。
 
+## 会话续聊与账号出口
+
+`/v1/messages` 默认启用持久会话。客户端可继续发送完整历史；网关在匹配到上一轮已交付的回答时，沿用同一个网页聊天，只转发新增轮次和本轮配置。不带会话 ID 时，仅在同一经过认证的调用方范围内按完整历史匹配，不会根据相同首句合并聊天。共享的可信网关密钥需要透传用户身份，才能在无会话 ID 时自动续接。已有配置若显式设置 `session_enabled: false`，请在「系统管理」开启。
+
+生成槽位默认 4，可在「系统管理」调整为 1–32；同一账号仍串行。「出口管理」可添加和检测 HTTP、HTTPS 或 SOCKS5 代理，再到「账号管理」为每个账号选择出口。未绑定时沿用全局代理；已绑定出口不可用时，不会自动直连。
+
 ## 账号用量
 
 账号列表、详情和号池卡片显示最近记录的 5 小时、7 天已用比例及重置时间，时间按浏览器所在时区展示。数据来自对话的 `message_limit` 事件，通过本服务的 API 或官网镜像发送对话时采集，不额外发送消息查询额度。刷新列表只能读取最近记录；从未收到用量事件时显示“暂无记录”，超过重置时间后保留原值并提示待更新。
@@ -78,7 +100,7 @@ GitHub 图标使用[官方品牌资源](https://brand.github.com/foundations/log
 
 字段依据 2026-10-29 用户从 `POST /api/organizations/{组织}/chat_conversations/{会话}/completion` 捕获的[真实响应](internal/service/testdata/message_limit.json)：读取 `message_limit.windows` 中的 `utilization`（0.16 表示已用 16%）和 `resets_at`（Unix 秒）。这份响应的顶层 `resetsAt` 为 `null`，不用于重置时间展示。
 
-已有数据库可在升级启动前执行一次迁移：
+历史 SQLite 版本可在升级启动前执行一次迁移（不适用于 PostgreSQL）：
 
 ```bash
 sqlite3 data/app.db < migrations/20261029_add_account_usage.sql
@@ -90,15 +112,15 @@ sqlite3 data/app.db < migrations/20261029_add_account_usage.sql
 
 2026-10-29 实测普通对话、启用思考模式的对话及会话详情，均未返回输入、输出、缓存或思考 Token 计数。保留的[真实对话流](internal/service/testdata/completion.sse)包含模型、文本事件、额度窗口和结束事件，不能从额度百分比反推 Token 数。
 
-新增记录使用 `tiktoken-go/tokenizer` 的 `cl100k_base` 参考词表估算文本，不再按 UTF-8 字节数除以 4。该词表属于 OpenAI，不能保证比字节估算更接近当前 Claude 的真实用量；[Anthropic 公开的旧分词器](https://github.com/anthropics/anthropic-tokenizer-typescript)也明确不适用于 Claude 3 及更新模型。只有实际模型返回的用量才能作为计费依据，不以本地分词结果冒充官方统计。
+新增 API 记录使用 `kiro_weighted_v1` 估算客户端逻辑输入，包含历史和工具定义，不等于这一轮实际发给网页的新增量。输出按内容块拼齐后估算回答、工具参数和可见思考，避免流式分片影响统计。估算不是官方用量，不用于对账或计费。
 
-输入逐项计算实际发送的提示词、文本附件及风格提示；输出按内容块拼齐后计算回答、工具参数和可见思考，避免流式分片改变统计结果。概览和日志分别保存「回答与工具」「可见思考」，总量只相加一次；兼容接口的 `output_tokens` / `completion_tokens` 包含这两项，并复用同一份采集记录，不把本地添加的 `<think>`、Markdown 包装或错误提示算作模型输出。Chat 流式请求可用 `stream_options.include_usage: true` 接收最终用量；Messages 流式在 `message_delta.usage` 返回最终输入、输出累计值。
+兼容接口的 `output_tokens` / `completion_tokens` 包含回答、工具参数和可见思考，不把本地添加的 Markdown 包装或提示计入模型输出。Chat 流式请求可用 `stream_options.include_usage: true` 接收最终用量；Messages 流式在 `message_delta.usage` 返回最终用量。
 
-不计图片、缓存、隐藏思考、网页已有对话历史、上游内部提示和未公开的工具开销；未返回思考文本时的 0 仅代表没有采集到可见思考，不代表实际思考消耗为 0。历史记录保留原估算值，缺少完整原始内容不能重新分词。兼容接口和管理统计均为估算，不用于对账或计费。
+「系统管理 → Messages 模拟缓存」默认关闭。开启后，带 `cache_control` 的请求按前缀与有效期本地估算 `cache_creation_input_tokens` 和 `cache_read_input_tokens`，并以 `X-Claude2API-Cache-Usage: simulated` 标记来源。兼容响应的普通输入与两类缓存相加等于原来的总输入；只有普通输入会变为零时，才从缓存项中保留 1 Token 作为普通输入。未提供缓存标记时，暂不自动建立断点。此功能只提供计量兼容，不代表上游缓存命中、折扣或推理量减少。
 
 API 调用和镜像对话的统计独立保存在 `usage_records`，按账号、模型和调用来源关联；删除或清理调用日志不会删除用量记录。API 调用的记录范围是一轮公开请求，镜像的记录范围是一轮 completion 请求，不回填升级前未记录的历史。账号详情显示全时段累计用量。
 
-管理页默认进入「数据概览」，支持今天、7 天、30 天、90 天和全部范围。模型与账号用量分别分页；缓存用量显示“未提供”，不推算缓存命中率或费用。请求活跃度固定展示近 180 天。
+管理页「数据概览」单列模拟缓存，仍按完整输入统计总量，不重复计入缓存；历史记录保留原估算值，不回填缓存用量。
 
 管理查询：`GET /api/usage?days=30&timezone_offset=-480&group=model&offset=0&limit=10`，沿用管理鉴权。`days=0` 为全部，正数从当地当天零点回溯指定天数；`timezone_offset` 使用浏览器 `getTimezoneOffset()` 的分钟值；`group` 为 `account` 或 `model`，可传 `account` 精确筛选邮箱。返回汇总、每日趋势、分组分页、来源分布及近 180 天活跃度，明确标注 `token_source: estimated`，`current_token_method: cl100k_base` 仅说明新增记录的方法，汇总可能包含旧估算；`cache_tokens: null` 表示未提供。
 

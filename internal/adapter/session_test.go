@@ -84,8 +84,16 @@ func TestAttachAnthropicSessionTrustedIdentity(t *testing.T) {
 	if fallback.UserID == ordinarySession.UserID || fallback.Scope == first.Scope && fallback.UserID == first.UserID {
 		t.Fatal("不同 Key 或可信用户不能串到相同会话范围")
 	}
-	if session, err := attach(trusted.Key, "", "", "user-42"); err != nil || session != nil {
-		t.Fatal("缺少会话 ID 应继续使用独立请求模式")
+	implicit, err := attach(trusted.Key, "", "", "user-42")
+	if err != nil || implicit == nil || implicit.ClientID != "" || implicit.InferenceScope == "" {
+		t.Fatal("缺少会话 ID 时应在已认证用户范围内按已交付历史续接")
+	}
+	otherKey, err := attach(rotated.Key, "", "", "user-42")
+	if err != nil || otherKey == nil || otherKey.InferenceScope == implicit.InferenceScope {
+		t.Fatal("无会话 ID 的历史不能跨不同接入 Key 续接")
+	}
+	if session, err := attach(trusted.Key, "", "", ""); err != nil || session != nil {
+		t.Fatal("共享网关 Key 缺少可验证用户时，不应自动关联历史")
 	}
 	if _, err := attach(trusted.Key, "conversation-A", "conversation-B", "user-42"); err == nil {
 		t.Fatal("请求头与 metadata 的会话 ID 冲突必须被拒绝")
