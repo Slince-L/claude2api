@@ -28,6 +28,7 @@ func NewMainEngine() *gin.Engine {
 	admin.GET("/session", handler.AdminSession)
 
 	admin.GET("/accounts", handler.AdminAccounts)
+	admin.POST("/accounts/export", handler.AdminExportAccounts)
 	admin.POST("/accounts/import", handler.AdminImportAccounts)
 	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
 	admin.POST("/accounts/state", handler.AdminAccountState)

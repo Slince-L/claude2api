@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"claude2api/internal/config"
+	"claude2api/internal/middleware"
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
 
@@ -19,6 +20,35 @@ import (
 
 func AdminAccounts(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"accounts": service.PublicAccounts()})
+}
+
+// AdminExportAccounts 校验本次输入的管理密码后，将全部非空 sessionKey 按行导出。
+func AdminExportAccounts(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请填写管理密码后重新导出"})
+		return
+	}
+	// 登录态只用于进入管理接口，导出必须另行校验本次提交的密码。
+	if !middleware.AdminCredentialValid(strings.TrimSpace(body.Password)) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "管理密码不匹配，请重新输入"})
+		return
+	}
+	keys := []string{}
+	for _, account := range repository.LoadAccounts() {
+		if key := service.SessionKey(&account); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "暂无可导出的 sessionKey，请先导入账号"})
+		return
+	}
+	c.Header("Content-Disposition", `attachment; filename="sessionKeys.txt"`)
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(strings.Join(keys, "\n")+"\n"))
 }
 
 // AdminImportAccounts 批量导入账号。

@@ -169,6 +169,7 @@
             <button id="btn-refresh-all" class="btn">一键刷新</button>
             <button id="btn-import" class="btn">批量导入</button>
             <button id="btn-del-expired" class="btn">删除失效</button>
+            <button id="btn-export" class="btn">导出 sessionKey</button>
           </div>
           <div id="refresh-all-progress" class="task-progress hidden">
             <div><span>正在刷新账号</span><span class="task-progress-text"></span></div>
@@ -716,6 +717,25 @@
           <button id="pool-key-submit" class="btn btn-primary">确定</button>
           <div id="pool-key-err" class="key-err"></div>
         </div>
+      </div>
+    </div>
+    <div id="export-mask" class="modal-mask hidden">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="export-title">
+        <div class="modal-head">
+          <div class="modal-title" id="export-title">导出 sessionKey</div>
+          <button id="export-close" class="btn-link modal-x" aria-label="关闭导出窗口">×</button>
+        </div>
+        <form id="export-form" class="modal-body">
+          <p class="block-desc">导出全部账号已保存的 sessionKey，每行一个。请输入管理密码确认。</p>
+          <label class="field" for="export-password">管理密码
+            <input id="export-password" type="password" class="inp" placeholder="请输入管理密码" autocomplete="off" required />
+          </label>
+          <div id="export-error" class="key-err" role="alert"></div>
+          <div class="modal-actions">
+            <button id="btn-export-cancel" type="button" class="btn">取消</button>
+            <button id="btn-export-submit" type="submit" class="btn btn-primary">确认导出</button>
+          </div>
+        </form>
       </div>
     </div>
     <div id="import-mask" class="modal-mask hidden">

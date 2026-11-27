@@ -422,6 +422,48 @@ function setProgress(id, completed, total, text = `${completed}/${total}`) {
   box.querySelector(".task-progress-text").textContent = text;
 }
 
+function closeExport() {
+  $("#export-mask").classList.add("hidden");
+  $("#export-password").value = "";
+  $("#export-error").textContent = "";
+}
+
+async function exportAccounts(event) {
+  event.preventDefault();
+  const input = $("#export-password");
+  const btn = $("#btn-export-submit");
+  if (btn.disabled) return;
+  if (!input.value.trim()) {
+    $("#export-error").textContent = "请输入管理密码后导出";
+    input.focus();
+    return;
+  }
+  btn.disabled = $("#btn-export").disabled = true;
+  btn.textContent = "正在导出…";
+  $("#export-error").textContent = "";
+  try {
+    const request = api("/api/accounts/export", "POST", { password: input.value }, true);
+    input.value = "";
+    const response = await request;
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "sessionKeys.txt";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    closeExport();
+    showMsg("sessionKey 已导出", "ok");
+  } catch (error) {
+    $("#export-error").textContent = error.message;
+    input.focus();
+  } finally {
+    btn.disabled = $("#btn-export").disabled = false;
+    btn.textContent = "确认导出";
+  }
+}
+
 async function importAccounts() {
   const text = $("#import-keys").value;
   if (!text.trim()) return showMsg("请输入 sessionKey", "err");
@@ -1155,6 +1197,18 @@ $("#account-models").addEventListener("click", (e) => {
 
 $("#btn-refresh").addEventListener("click", refreshAccountsPage);
 $("#btn-refresh-all").addEventListener("click", refreshAllAccounts);
+$("#btn-export").addEventListener("click", () => {
+  closeExport();
+  $("#export-mask").classList.remove("hidden");
+  $("#export-password").focus();
+});
+$("#export-form").addEventListener("submit", exportAccounts);
+for (const id of ["#btn-export-cancel", "#export-close"]) {
+  $(id).addEventListener("click", closeExport);
+}
+$("#export-mask").addEventListener("click", (event) => {
+  if (event.target === $("#export-mask")) closeExport();
+});
 $("#btn-import").addEventListener("click", () => {
   $("#import-progress").classList.add("hidden");
   $("#import-mask").classList.remove("hidden");
@@ -1280,6 +1334,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#detail-mask").classList.contains("hidden"))
     closeDetail();
   if (e.key === "Escape") $("#import-mask").classList.add("hidden");
+  if (e.key === "Escape") closeExport();
 });
 
 $("#status-tabs").addEventListener("click", (e) => {
