@@ -196,13 +196,22 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 		} else {
 			assistant = deliveredAssistant(prompt, output)
 		}
-		finishErr = res.Finish(assistant, output, err)
-		if finishErr != nil {
-			slog.Error("[会话] 保存本轮结果失败", "err", finishErr)
+		// Messages交付快照先停止并等待心跳，保证写入错误不会在此检查后被遗漏。
+		if err == nil && endpoint == "messages" && prompt.Context != nil && prompt.Context.Err() != nil {
+			err = prompt.Context.Err()
+			finishErr = err
+		}
+		if commitErr := res.Finish(assistant, output, err); commitErr != nil {
+			finishErr = commitErr
+			slog.Error("[会话] 保存本轮结果失败", "err", commitErr)
 			if err == nil {
-				err = fmt.Errorf("本轮会话保存未完成，请重试恢复: %w", finishErr)
+				err = fmt.Errorf("本轮会话保存未完成，请重试恢复: %w", commitErr)
 			}
 		}
+	}
+	if err == nil && endpoint == "messages" && prompt.Context != nil && prompt.Context.Err() != nil {
+		err = prompt.Context.Err()
+		finishErr = err
 	}
 	if res.Replayed && res.Usage != nil {
 		return res.Usage.TextUsage, finishErr
@@ -343,12 +352,18 @@ func newSSE(c *gin.Context) *sseWriter {
 	return &sseWriter{c.Writer, flusher}
 }
 
-func (s *sseWriter) write(prefix string, payload any) {
-	b, _ := json.Marshal(payload)
-	fmt.Fprintf(s.w, "%s%s\n\n", prefix, b)
+func (s *sseWriter) write(prefix string, payload any) error {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if _, err = fmt.Fprintf(s.w, "%s%s\n\n", prefix, b); err != nil {
+		return err
+	}
 	if s.flusher != nil {
 		s.flusher.Flush()
 	}
+	return nil
 }
 
 func (s *sseWriter) data(payload any) { s.write("data: ", payload) }

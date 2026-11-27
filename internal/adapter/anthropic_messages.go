@@ -1,10 +1,13 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
@@ -221,11 +224,20 @@ func anthropicNonStream(c *gin.Context, model string, prompt service.Prompt) {
 type messageStream struct {
 	*sseWriter
 	*messageOutput
+	writeMu       sync.Mutex
+	firstWriteErr error
+	cancelWrite   context.CancelFunc
+	startedAt     time.Time
+	lastEventAt   time.Time
+	lastPingAt    time.Time
+	pingCount     int
 }
 
 func newMessageStream(c *gin.Context, model string) *messageStream {
 	writer := newSSE(c)
-	stream := &messageStream{writer, newMessageOutput(writer.event)}
+	stream := &messageStream{sseWriter: writer, startedAt: time.Now()}
+	// 所有Messages事件走局部串行出口；直接绑定writer.event会绕过心跳写锁。
+	stream.messageOutput = newMessageOutput(stream.event)
 	stream.event("message_start", gin.H{
 		"type": "message_start",
 		"message": gin.H{
@@ -366,11 +378,23 @@ func messagesErrorResponse(c *gin.Context, stream *messageStream, err error) boo
 }
 
 func anthropicStream(c *gin.Context, model string, prompt service.Prompt) {
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	prompt.Context = ctx
 	stream := newMessageStream(c, model)
+	stopHeartbeat := stream.startHeartbeat(ctx, cancel, messageHeartbeatInterval)
+	defer stopHeartbeat()
+	var resultErr error
+	defer func() { stream.logFailure(c.Request.Context(), prompt, c.GetHeader("X-Gateway-Request-Id"), resultErr) }()
 	stream.open(gin.H{"type": "text", "text": ""})
 	_, usage, err := runAndCollect("messages", model, true, prompt, func(text string) {
 		stream.delta(gin.H{"type": "text_delta", "text": text})
-	}, stream.assistant)
+	}, func() json.RawMessage {
+		stopHeartbeat()
+		return stream.assistant()
+	})
+	stopHeartbeat()
+	resultErr = err
 	if messagesErrorResponse(c, stream, err) {
 		return
 	}
@@ -408,12 +432,24 @@ func anthropicToolNonStream(c *gin.Context, model string, prompt service.Prompt)
 
 // anthropicToolStream 带 tools 的流式：把标签事件转成 Anthropic content_block 事件。
 func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	prompt.Context = ctx
 	stream := newMessageStream(c, model)
+	stopHeartbeat := stream.startHeartbeat(ctx, cancel, messageHeartbeatInterval)
+	defer stopHeartbeat()
+	var resultErr error
+	defer func() { stream.logFailure(c.Request.Context(), prompt, c.GetHeader("X-Gateway-Request-Id"), resultErr) }()
 	stopReason := "end_turn"
 
 	_, usage, err := runTaggedStream("messages", model, prompt, func(ev TaggedStreamEvent) {
 		stream.tagged(prompt, ev)
-	}, stream.assistant)
+	}, func() json.RawMessage {
+		stopHeartbeat()
+		return stream.assistant()
+	})
+	stopHeartbeat()
+	resultErr = err
 	if messagesErrorResponse(c, stream, err) {
 		return
 	}
