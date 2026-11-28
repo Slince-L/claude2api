@@ -57,7 +57,7 @@ func ImportAccount(key string) (*repository.Account, error) {
 	lease := clientFor(account, proxy)
 	lease.Lock()
 	defer lease.Unlock()
-	// 查询可在锁外进行，但最终替换必须等待旧生成或刷新完成，避免旧续期覆盖新凭据。
+	// 最终替换与刷新使用同一把锁；在途生成的旧凭据由续期写回时校验。
 	if err := repository.UpsertAccount(account); err != nil {
 		return nil, fmt.Errorf("账号暂未保存，请检查数据库: %w", err)
 	}

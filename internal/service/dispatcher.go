@@ -20,6 +20,8 @@ var (
 	apiClients   = map[string]*accountClient{}
 )
 
+const MAX_ACCOUNT_GENERATIONS = 2
+
 type accountClient struct {
 	sync.Mutex
 	*ClaudeAI
@@ -27,6 +29,7 @@ type accountClient struct {
 	proxy        string
 	ready        bool
 	blockedUntil time.Time
+	generations  chan struct{}
 	// deleteMu 只串行化删会话，避免后台清理抢走请求用的账号锁。
 	deleteMu sync.Mutex
 }
@@ -40,7 +43,44 @@ func clientFor(acct *repository.Account, _ string) *accountClient {
 		client = &accountClient{}
 		apiClients[acct.Email] = client
 	}
+	if client.generations == nil {
+		client.generations = make(chan struct{}, MAX_ACCOUNT_GENERATIONS)
+	}
 	return client
+}
+
+// acquireGeneration 等待账号名额；调用方不得持有账号锁，以便在途请求能完成并归还名额。
+func (lease *accountClient) acquireGeneration(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case lease.generations <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-lease.generations
+			return nil, err
+		}
+		return func() { <-lease.generations }, nil
+	}
+}
+
+// sendAccountMessage 只在生成期间释放账号锁。请求独占上下文、组织快照和生成状态。
+func (lease *accountClient) sendAccountMessage(email, convID, model string, prompt Prompt, attachments []map[string]any, files []string, onText func(string)) (int, *repository.UsageRecord, CompletionState, error) {
+	base := lease.ClaudeAI
+	client := &ClaudeAI{orgUUID: base.orgUUID, client: base.client, headers: base.headers, requestContext: base.requestContext}
+	lease.Unlock()
+	defer lease.Lock()
+	status, usage, err := client.SendMessage(email, convID, model, prompt, attachments, files, onText)
+	return status, usage, client.LastCompletion, err
+}
+
+// persistGenerationKey 防止旧连接上的在途请求覆盖重新导入的凭据。
+func (lease *accountClient) persistGenerationKey(account *repository.Account, client *ClaudeAI) {
+	if lease.ClaudeAI == client {
+		lease.sessionKey = persistSessionKey(account.Email, client, lease.sessionKey)
+	}
 }
 
 // prepareAccountClient 在账号锁内重读资格，并按本次绑定组织准备客户端。
@@ -152,6 +192,10 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 		}
 		tried[account.ID] = true
 		lease := clientFor(account, settings.Proxy)
+		releaseGeneration, err := lease.acquireGeneration(prompt.Context)
+		if err != nil {
+			return res, err
+		}
 		lease.Lock()
 		current, err := prepareAccountClient(lease, account, settings.Proxy, reqModel, "")
 		var completion *CompletionError
@@ -166,10 +210,12 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 		if upstreamRateLimit(err) != nil {
 			if saveErr := coolAccount(account, lease, err); saveErr != nil {
 				lease.Unlock()
+				releaseGeneration()
 				return res, &CompletionError{StatusCode: 503, Err: saveErr}
 			}
 		}
 		lease.Unlock()
+		releaseGeneration()
 		if err == nil {
 			return res, nil
 		}
@@ -190,7 +236,7 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 	return res, &CompletionError{StatusCode: res.StatusCode, Err: lastErr}
 }
 
-// completeStatelessAttempt 在稳定账号锁内执行一次请求，错误统一交给外层登记冷却。
+// completeStatelessAttempt 新建独立 chat，生成结束后由外层登记冷却并归还账号名额。
 func completeStatelessAttempt(lease *accountClient, account *repository.Account, reqModel string, prompt Prompt, onText func(string)) (res CompletionResult, err error) {
 	settings := config.Get()
 	res.Account = account.Email
@@ -221,11 +267,11 @@ func completeStatelessAttempt(lease *accountClient, account *repository.Account,
 		}
 		return res, err
 	}
-	res.StatusCode, res.Usage, err = client.SendMessage(account.Email, convID, strings.TrimSuffix(reqModel, "-thinking"), prompt, attachments, files, onText)
+	res.StatusCode, res.Usage, _, err = lease.sendAccountMessage(account.Email, convID, strings.TrimSuffix(reqModel, "-thinking"), prompt, attachments, files, onText)
 	if err != nil {
 		return res, err
 	}
-	persistSessionKey(account.Email, client, SessionKey(account))
+	lease.persistGenerationKey(account, client)
 	if settings.ChatDelete {
 		go func() {
 			select {

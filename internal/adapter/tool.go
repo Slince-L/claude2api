@@ -2,7 +2,9 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -196,50 +198,79 @@ func runTaggedStream(endpoint, model string, prompt service.Prompt, onEvent func
 
 func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prompt, onEvent func(TaggedStreamEvent), delivery ...func() json.RawMessage) (string, repository.TextUsage, error) {
 	parser := NewTaggedStreamParser()
+	isMessages := endpoint == "messages"
 	start := time.Now()
 	firstTokenMs := int64(0)
 	firstSeen := false
 	var output strings.Builder
-	var eventErr error
-	allowedTools := map[string]bool{}
-	if endpoint == "messages" {
+	var parseErr error
+	var pending []TaggedStreamEvent
+	var finished, hasOutput bool
+	if isMessages {
 		var request struct {
 			Tools json.RawMessage `json:"tools"`
 		}
 		_ = json.Unmarshal(prompt.RawRequest, &request)
+		allowedTools := map[string]map[string]any{}
 		for _, tool := range parseTools(request.Tools) {
 			fn := tool
 			if nested, ok := tool["function"].(map[string]any); ok {
 				fn = nested
 			}
 			if name, ok := fn["name"].(string); ok {
-				allowedTools[name] = true
+				schema := mapField(fn, "input_schema")
+				if schema == nil {
+					schema = mapField(fn, "parameters")
+				}
+				allowedTools[name] = schema
+			}
+		}
+		parser.toolDecoder = func(raw string, single bool) ([]TaggedToolCall, error) {
+			return decodeMessagesToolBatch(raw, single, allowedTools)
+		}
+	}
+	emit := func(events []TaggedStreamEvent) {
+		for _, event := range events {
+			if !isMessages {
+				onEvent(event)
+			} else if event.BlockType != BlockThinking {
+				hasOutput = hasOutput || event.Type == EventToolCall || (event.Type == EventBlockDelta && strings.TrimSpace(event.Text) != "")
+				pending = append(pending, event)
 			}
 		}
 	}
-	emitEvent := func(ev TaggedStreamEvent) {
-		if eventErr != nil {
-			return
+	flush := func() {
+		for _, event := range pending {
+			onEvent(event)
 		}
-		if endpoint == "messages" && ev.Type == EventToolCall && !allowedTools[ev.Name] {
-			// 网页中仍可能记得旧工具，绝不能让客户端执行本轮没有声明的调用。
-			eventErr = fmt.Errorf("上游返回了本轮未声明的工具 %q，请检查当前工具配置后重试", ev.Name)
-			return
-		}
-		onEvent(ev)
+		pending = nil
 	}
-	if endpoint == "messages" {
-		prompt.RecoveryInstruction = "Complete the pending latest user request in this conversation now. Your previous turn contained no final answer or external tool call. Return exactly one terminal block: <tool_calls>[{\"name\":\"declared tool name\",\"arguments\":{}}]</tool_calls> when an external tool is needed, or <final_answer>the answer</final_answer>. Never output <think>, internal reasoning, a plan to answer later, or fabricated tool results. Use only the external tools declared earlier."
-		prompt.OutputValid = func(raw string) bool {
-			parsed := parseMessagesToolOutput(raw)
-			return parsed.IsToolCall() || strings.TrimSpace(parsed.FinalAnswer) != ""
+	finish := func() {
+		if finished || parseErr != nil {
+			return
+		}
+		finished = true
+		var events []TaggedStreamEvent
+		events, parseErr = parser.Finish()
+		emit(events)
+		if isMessages && parseErr == nil && !hasOutput {
+			parseErr = fmt.Errorf("模型本轮没有返回正文，请重试")
+		}
+	}
+	if isMessages {
+		prompt.RecoveryInstruction = "Complete the pending latest user request. The previous output was empty or had an invalid tool call. Return exactly one terminal block: <tool_calls>[{\"name\":\"declared tool name\",\"arguments\":{}}]</tool_calls> when a tool is needed, or <final_answer>the answer</final_answer>. Use valid JSON, only declared tools, and all required arguments. Do not output thinking or fabricate tool results."
+		prompt.OutputValid = func(string) bool {
+			// 上游完整结束才判断是否纠正；与发送端复用同一个解析结果。
+			finish()
+			return parseErr == nil
 		}
 		prompt.ResetOutput = func() {
-			if parser.openBlock != "" {
-				emitEvent(TaggedStreamEvent{Type: EventBlockEnd, BlockType: parser.openBlock})
-			}
+			decoder := parser.toolDecoder
 			output.Reset()
 			parser = NewTaggedStreamParser()
+			parser.toolDecoder = decoder
+			pending, parseErr = nil, nil
+			finished, hasOutput = false, false
 			firstSeen = false
 		}
 	}
@@ -249,29 +280,26 @@ func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prom
 			firstTokenMs = time.Since(start).Milliseconds()
 		}
 		output.WriteString(t)
-		events, perr := parser.Feed(t)
-		if perr != nil {
+		if parseErr != nil {
 			return
 		}
-		for _, ev := range events {
-			emitEvent(ev)
+		var events []TaggedStreamEvent
+		events, parseErr = parser.Feed(t)
+		emit(events)
+		// 显式正文可以立即流出；工具和未分类前缀等到整轮验证完再发。
+		if isMessages && parseErr == nil && parser.finalText {
+			flush()
 		}
 	})
 	raw := output.String()
 	if err == nil {
-		var events []TaggedStreamEvent
-		events, err = parser.Finish()
-		for _, ev := range events {
-			emitEvent(ev)
+		finish()
+		err = parseErr
+		if isMessages && err == nil && prompt.Context != nil {
+			err = prompt.Context.Err()
 		}
-	}
-	if err == nil {
-		err = eventErr
-	}
-	if endpoint == "messages" && err == nil {
-		parsed := parseMessagesToolOutput(raw)
-		if !parsed.IsToolCall() && strings.TrimSpace(parsed.FinalAnswer) == "" {
-			err = fmt.Errorf("模型本轮没有返回正文，请重试")
+		if isMessages && err == nil {
+			flush()
 		}
 	}
 	usage, finishErr := logCompletion(endpoint, model, streaming, prompt, raw, res, err, start, firstTokenMs, delivery...)
@@ -279,4 +307,112 @@ func runTaggedOutput(endpoint, model string, streaming bool, prompt service.Prom
 		err = finishErr
 	}
 	return raw, usage, err
+}
+
+// decodeMessagesToolBatch 只修补数组最后的对象闭合符，然后校验整批调用。
+func decodeMessagesToolBatch(raw string, single bool, tools map[string]map[string]any) ([]TaggedToolCall, error) {
+	var payload any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		var syntax *json.SyntaxError
+		// 必须是最后一个 ] 触发的错误，且只插入一个 } 就能通过标准解析。
+		if single || !strings.HasSuffix(raw, "}]") || !errors.As(err, &syntax) || syntax.Offset != int64(len(raw)) ||
+			json.Unmarshal([]byte(raw[:len(raw)-1]+"}]"), &payload) != nil {
+			return nil, fmt.Errorf("上游工具调用的 JSON 格式不正确")
+		}
+	}
+	var calls []TaggedToolCall
+	if single {
+		call, err := parseToolCallItem(payload)
+		if err != nil {
+			return nil, fmt.Errorf("上游工具调用缺少名称或参数结构不正确")
+		}
+		calls = []TaggedToolCall{call}
+	} else {
+		var err error
+		calls, err = parseToolItems(payload)
+		if err != nil {
+			return nil, fmt.Errorf("上游工具调用列表为空或结构不正确")
+		}
+	}
+	for _, call := range calls {
+		schema, ok := tools[call.Name]
+		if !ok {
+			return nil, fmt.Errorf("上游返回了本轮未声明的工具")
+		}
+		if call.Arguments == nil || !matchesToolSchema(call.Arguments, schema) {
+			return nil, fmt.Errorf("上游工具调用的参数缺失或类型不正确：%s", call.Name)
+		}
+	}
+	return calls, nil
+}
+
+// matchesToolSchema 检查工具声明的必填字段和 JSON 类型，包括对象属性及数组元素。
+func matchesToolSchema(value any, schema map[string]any) bool {
+	if typ, ok := schema["type"].(string); ok && !matchesToolType(value, typ) {
+		return false
+	}
+	if types, ok := schema["type"].([]any); ok {
+		matched := false
+		for _, typ := range types {
+			if name, ok := typ.(string); ok && matchesToolType(value, name) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		if required, ok := schema["required"].([]any); ok {
+			for _, field := range required {
+				if name, ok := field.(string); ok {
+					if _, exists := value[name]; !exists {
+						return false
+					}
+				}
+			}
+		}
+		if props := mapField(schema, "properties"); props != nil {
+			for name, arg := range value {
+				if child := mapField(props, name); child != nil && !matchesToolSchema(arg, child) {
+					return false
+				}
+			}
+		}
+	case []any:
+		if items := mapField(schema, "items"); items != nil {
+			for _, item := range value {
+				if !matchesToolSchema(item, items) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func matchesToolType(value any, typ string) bool {
+	switch typ {
+	case "object":
+		_, ok := value.(map[string]any)
+		return ok
+	case "array":
+		_, ok := value.([]any)
+		return ok
+	case "string":
+		_, ok := value.(string)
+		return ok
+	case "boolean":
+		_, ok := value.(bool)
+		return ok
+	case "integer", "number":
+		number, ok := value.(float64)
+		return ok && (typ == "number" || math.Trunc(number) == number)
+	case "null":
+		return value == nil
+	default:
+		return true
+	}
 }

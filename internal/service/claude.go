@@ -542,7 +542,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		record.Success = false
 		return fhttp.StatusBadRequest, record, parseErr
 	}
-	// 上游有时完整结束却只给出思考。只在未产生可见结果时续接一次，不能循环重试或泄漏思考。
+	// 上游完整结束却没有可交付结果时，在原会话内纠正一次。
 	if parseErr == nil && prompt.HideThinking && prompt.OutputValid != nil && !prompt.OutputValid(emitted.String()) && !prompt.RecoveryAttempt && claudeAI.LastCompletion.Completed && claudeAI.LastCompletion.AssistantUUID != "" {
 		followup := prompt
 		followup.RecoveryAttempt = true
@@ -554,7 +554,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		if prompt.ResetOutput != nil {
 			prompt.ResetOutput()
 		}
-		slog.Warn("[API] 上游仅返回内部内容，追加一次有界纠正", "model", model)
+		slog.Warn("[API] 上游未返回可交付结果，追加一次纠正", "model", model)
 		status, next, recoveryErr := claudeAI.SendMessage(email, convID, model, followup, nil, nil, onText)
 		if next != nil {
 			next.OutputTokens += record.OutputTokens

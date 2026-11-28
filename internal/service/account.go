@@ -109,21 +109,28 @@ func StartAccountStatusMonitor() {
 
 // persistSessionKey 在上游换发 sessionKey 时把它写回数据库，
 // 让续期在重启后仍然生效。只有值真的变化才写，避免无谓落盘。
-func persistSessionKey(email string, client *ClaudeAI, initialKey string) {
+func persistSessionKey(email string, client *ClaudeAI, initialKey string) string {
 	latest, changed := client.LatestSessionKey(initialKey)
-	if !changed {
-		return
+	if !changed || latest == "" {
+		return initialKey
 	}
-	if latest == "" {
-		return
-	}
-	repository.UpdateAccount(email, func(a *repository.Account) {
+	updated := false
+	saved := repository.UpdateAccount(email, func(a *repository.Account) {
+		// 在途生成可能使用旧凭据；重新导入后的值不能被旧连接覆盖。
+		if SessionKey(a) != initialKey {
+			return
+		}
 		if a.Cookies == nil {
 			a.Cookies = map[string]string{}
 		}
 		a.Cookies["sessionKey"] = latest
+		updated = true
 	})
+	if !saved || !updated {
+		return initialKey
+	}
 	slog.Info("[续期] 上游换发 sessionKey，已写回数据库", "email", email)
+	return latest
 }
 
 func RefreshAccount(email string) (*repository.Account, bool) {

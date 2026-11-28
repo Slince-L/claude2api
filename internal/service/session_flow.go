@@ -123,13 +123,28 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		}
 		res.Account = account.Email
 		lease := clientFor(account, settings.Proxy)
+		accountCtx, stopAccount := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
+		releaseGeneration, slotErr := lease.acquireGeneration(accountCtx)
+		stopAccount()
+		if slotErr != nil {
+			return res, sessionError(429, "账号繁忙，请稍后重试: %v", slotErr)
+		}
+		releaseAttempt = releaseGeneration
+		slotCtx, stopSlot := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
+		releaseSlot, slotErr := sessionSlots.acquire(slotCtx)
+		stopSlot()
+		if slotErr != nil {
+			return res, sessionError(429, "上游排队超时，请重试")
+		}
+		releaseAttempt = func() { releaseSlot(); releaseGeneration() }
+		// 等全局槽位时不能持账号锁，否则在途生成无法重新加锁并归还槽位。
 		lockCtx, stopLock := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
 		lockErr := lockSessionAccount(lockCtx, lease)
 		stopLock()
 		if lockErr != nil {
 			return res, sessionError(429, "账号繁忙，请稍后重试: %v", lockErr)
 		}
-		releaseAttempt = lease.Unlock
+		releaseAttempt = func() { lease.Unlock(); releaseSlot(); releaseGeneration() }
 		orgUUID := session.OrgUUID
 		if candidate {
 			orgUUID = session.CandidateOrgUUID
@@ -141,13 +156,6 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		if runErr != nil {
 			return res, failBoundRequest(session, runErr, 429)
 		}
-		slotCtx, stopSlot := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
-		releaseSlot, slotErr := sessionSlots.acquire(slotCtx)
-		stopSlot()
-		if slotErr != nil {
-			return res, sessionError(429, "上游排队超时，请重试")
-		}
-		releaseAttempt = func() { releaseSlot(); lease.Unlock() }
 		client := lease.ClaudeAI
 		client.requestContext = ctx
 		status := 0
@@ -247,13 +255,13 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 								prompt.ResetOutput()
 							}
 						}
-						status, res.Usage, runErr = client.SendMessage(account.Email, convID, strings.TrimSuffix(model, "-thinking"), request, nil, files, func(text string) {
+						var state CompletionState
+						status, res.Usage, state, runErr = lease.sendAccountMessage(account.Email, convID, strings.TrimSuffix(model, "-thinking"), request, nil, files, func(text string) {
 							output.WriteString(text)
 							if onText != nil {
 								onText(text)
 							}
 						})
-						state := client.LastCompletion
 						turn.HumanUUID, turn.AssistantUUID, turn.StopReason = state.HumanUUID, state.AssistantUUID, state.StopReason
 						turn.ReplayOutput = output.String()
 						turn.Usage, _ = json.Marshal(res.Usage)
@@ -292,7 +300,7 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 			if res.Usage != nil && res.Usage.Account == "" {
 				res.Usage.Account = account.Email
 			}
-			persistSessionKey(account.Email, client, SessionKey(account))
+			lease.persistGenerationKey(account, client)
 			endAttempt()
 			res.StatusCode = 200
 			res.Finish = sessionFinish(session, turn, account, candidate, input, model, res.Usage, output.String())

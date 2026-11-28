@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // 标签工具协议（tagged tool protocol）：claude.ai 网页端只能输出纯文本，
@@ -254,6 +255,10 @@ func parseToolCallsBlock(rawJSON string) ([]TaggedToolCall, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid tool_calls json: %w", err)
 	}
+	return parseToolItems(payload)
+}
+
+func parseToolItems(payload any) ([]TaggedToolCall, error) {
 	arr, ok := payload.([]any)
 	if !ok {
 		return nil, fmt.Errorf("tool_calls payload must be an array")
@@ -442,6 +447,12 @@ type TaggedStreamParser struct {
 	inToolJSON     bool
 	toolTag        string
 	toolBuf        strings.Builder
+	toolDecoder    func(string, bool) ([]TaggedToolCall, error)
+	toolErr        error
+	toolTerminal   bool
+	toolQuoted     bool
+	toolEscape     bool
+	finalText      bool
 }
 
 func NewTaggedStreamParser() *TaggedStreamParser {
@@ -452,6 +463,9 @@ func (p *TaggedStreamParser) Feed(chunk string) ([]TaggedStreamEvent, error) {
 	var events []TaggedStreamEvent
 	for _, char := range chunk {
 		p.onChar(&events, char)
+		if p.toolErr != nil {
+			return nil, p.toolErr
+		}
 	}
 	p.flushText(&events)
 	return events, nil
@@ -459,7 +473,13 @@ func (p *TaggedStreamParser) Feed(chunk string) ([]TaggedStreamEvent, error) {
 
 func (p *TaggedStreamParser) Finish() ([]TaggedStreamEvent, error) {
 	var events []TaggedStreamEvent
+	if p.toolErr != nil {
+		return nil, p.toolErr
+	}
 	if !p.terminalClosed {
+		if p.toolDecoder != nil && (p.inToolJSON || (p.pendingTag && !p.inFinal && p.textMode != BlockThinking && isToolTagFragment(p.tagBuf.String()))) {
+			return nil, fmt.Errorf("上游工具调用未完整结束")
+		}
 		if p.pendingTag {
 			p.emitRaw(&events, p.tagBuf.String())
 			p.pendingTag = false
@@ -478,6 +498,22 @@ func (p *TaggedStreamParser) Finish() ([]TaggedStreamEvent, error) {
 
 func (p *TaggedStreamParser) onChar(events *[]TaggedStreamEvent, char rune) {
 	if p.terminalClosed {
+		if p.toolTerminal && !unicode.IsSpace(char) {
+			p.toolErr = fmt.Errorf("上游工具调用后含有额外内容")
+		}
+		return
+	}
+	// 工具参数里的标签是字面文本，例如写文件工具的代码内容。
+	if p.toolDecoder != nil && p.inToolJSON && !p.pendingTag && (p.toolQuoted || char == '"') {
+		p.toolBuf.WriteRune(char)
+		switch {
+		case p.toolEscape:
+			p.toolEscape = false
+		case char == '\\':
+			p.toolEscape = true
+		case char == '"':
+			p.toolQuoted = !p.toolQuoted
+		}
 		return
 	}
 	if p.pendingTag {
@@ -490,6 +526,10 @@ func (p *TaggedStreamParser) onChar(events *[]TaggedStreamEvent, char rune) {
 			return
 		}
 		if isTagPrefix(value) {
+			return
+		}
+		if p.toolDecoder != nil && !p.inToolJSON && !p.inFinal && p.textMode != BlockThinking && isToolTagFragment(value) {
+			p.toolErr = fmt.Errorf("上游工具调用标签格式不正确")
 			return
 		}
 		if char == '<' {
@@ -510,6 +550,10 @@ func (p *TaggedStreamParser) onChar(events *[]TaggedStreamEvent, char rune) {
 		return
 	}
 	p.emitRaw(events, string(char))
+}
+
+func isToolTagFragment(value string) bool {
+	return strings.HasPrefix(value, "<tool_call") || strings.HasPrefix(value, "</tool_call")
 }
 
 func (p *TaggedStreamParser) emitRaw(events *[]TaggedStreamEvent, text string) {
@@ -563,12 +607,16 @@ func (p *TaggedStreamParser) handleTag(events *[]TaggedStreamEvent, tag string) 
 	case "</tool_call>":
 		if p.inToolJSON {
 			p.finishToolJSON(events, true)
+		} else if p.toolDecoder != nil {
+			p.toolErr = fmt.Errorf("上游工具调用缺少开始标签")
 		} else {
 			p.appendText(events, tag)
 		}
 	case "</tool_calls>":
 		if p.inToolJSON {
 			p.finishToolJSON(events, false)
+		} else if p.toolDecoder != nil {
+			p.toolErr = fmt.Errorf("上游工具调用缺少开始标签")
 		} else {
 			p.appendText(events, tag)
 		}
@@ -583,7 +631,14 @@ func (p *TaggedStreamParser) finishToolJSON(events *[]TaggedStreamEvent, single 
 	p.toolBuf.Reset()
 	var calls []TaggedToolCall
 	var err error
-	if single {
+	if p.toolDecoder != nil {
+		calls, err = p.toolDecoder(raw, single)
+		if err != nil {
+			p.toolErr = err
+			return
+		}
+		p.toolTerminal = true
+	} else if single {
 		calls, err = parseToolCallBlock(raw)
 	} else {
 		calls, err = parseToolCallsBlock(raw)
@@ -608,6 +663,9 @@ func (p *TaggedStreamParser) ensureStarted(events *[]TaggedStreamEvent) {
 }
 
 func (p *TaggedStreamParser) appendText(events *[]TaggedStreamEvent, text string) {
+	if p.toolDecoder != nil && p.inFinal && !p.finalText && strings.TrimSpace(text) != "" {
+		p.finalText = true
+	}
 	p.ensureStarted(events)
 	if p.openBlock != p.textMode {
 		p.flushText(events)

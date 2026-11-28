@@ -38,7 +38,7 @@ func sessionLockKey(scope, userID, clientID string) string {
 	return string(key)
 }
 
-// 不同账号可同时生成；取得账号锁之后才占用槽，避免同账号的等待堵住其他账号。
+// 账号名额先于全局槽位取得，避免同账号的等待占满全局槽位。
 func (slots *generationSlots) acquire(ctx context.Context) (func(), error) {
 	for {
 		slots.mu.Lock()
@@ -148,6 +148,9 @@ func markSessionAccountFailure(account *repository.Account, status int, err erro
 	message := err.Error()
 	lower := strings.ToLower(message)
 	repository.UpdateAccount(account.Email, func(a *repository.Account) {
+		if a.ID != account.ID || SessionKey(a) != SessionKey(account) {
+			return
+		}
 		a.LastError = message
 		a.Failures++
 		if status == 401 || strings.Contains(lower, "account_session_invalid") || strings.Contains(lower, "http 401") {

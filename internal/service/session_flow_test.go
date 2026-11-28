@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,7 @@ type sessionFlowFixture struct {
 	nextMode      string
 }
 
-func newSessionFlowFixture(t *testing.T) *sessionFlowFixture {
+func newSessionFlowFixture(t *testing.T, beforeCompletion ...func(*http.Request) bool) *sessionFlowFixture {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	if err := os.WriteFile("config.yaml", []byte("admin_password: flow-test-password\nretry_count: 2\ndelete_chat: false\nsession_enabled: true\n"), 0600); err != nil {
@@ -46,7 +47,12 @@ func newSessionFlowFixture(t *testing.T) *sessionFlowFixture {
 	}
 	t.Cleanup(func() { _ = repository.CloseDB() })
 	fixture := &sessionFlowFixture{conversations: map[string]*WebConversation{}}
-	server := httptest.NewServer(http.HandlerFunc(fixture.serveHTTP))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(beforeCompletion) != 0 && strings.HasSuffix(r.URL.Path, "/completion") && !beforeCompletion[0](r) {
+			return
+		}
+		fixture.serveHTTP(w, r)
+	}))
 	t.Cleanup(server.Close)
 	apiIndexLock.Lock()
 	oldClients, oldIndex := apiClients, apiIndex
@@ -197,6 +203,146 @@ func loadFlowSession(t *testing.T, clientID string) *repository.ConversationSess
 		t.Fatalf("读取会话失败：%+v %v", session, err)
 	}
 	return session
+}
+
+// 在同一账号上实际交错两个上游 HTTP 请求，并验证同 chat 仍按父消息顺序续接。
+func TestAccountGenerationConcurrentAcrossChats(t *testing.T) {
+	type arrival struct {
+		path    string
+		release chan struct{}
+	}
+	entered := make(chan arrival, 4)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	fixture := newSessionFlowFixture(t, func(r *http.Request) bool {
+		request := arrival{r.URL.Path, make(chan struct{})}
+		select {
+		case entered <- request:
+		case <-ctx.Done():
+			return false
+		}
+		select {
+		case <-request.release:
+			return true
+		case <-r.Context().Done():
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	})
+	accountB := repository.AccountByEmail("two@example.test")
+	if accountB == nil || !repository.UpdateAccount(accountB.Email, func(a *repository.Account) { a.Disabled = true }) {
+		t.Fatal("未能将并发测试限定到一个账号")
+	}
+	// 让任意第三个不同 chat 在账号名额排队，而不是被全局两个槽位限制。
+	config.Update(map[string]any{"session_concurrency": 4})
+	type finished struct {
+		output string
+		err    error
+	}
+	var running sync.WaitGroup
+	t.Cleanup(running.Wait)
+	t.Cleanup(cancel)
+	start := func(requestCtx context.Context, p Prompt) <-chan finished {
+		p.Context = requestCtx
+		done := make(chan finished, 1)
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			var output strings.Builder
+			result, err := (Dispatcher{}).Complete("test-model", p, func(text string) { output.WriteString(text) })
+			text := output.String()
+			if result.Finish != nil {
+				commitErr := result.Finish(flowAssistant(text), text, err)
+				if err == nil {
+					err = commitErr
+				}
+			}
+			done <- finished{text, err}
+		}()
+		return done
+	}
+	waitFor := func() arrival {
+		t.Helper()
+		select {
+		case request := <-entered:
+			return request
+		case <-ctx.Done():
+			t.Fatal("并行请求没有到达上游")
+			return arrival{}
+		}
+	}
+	collect := func(done <-chan finished) finished {
+		t.Helper()
+		select {
+		case result := <-done:
+			return result
+		case <-ctx.Done():
+			t.Fatal("并发请求未在期限内完成")
+			return finished{}
+		}
+	}
+	assertQueued := func() {
+		t.Helper()
+		select {
+		case request := <-entered:
+			t.Fatalf("应当排队的请求提前到达上游：%s", request.path)
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+
+	history := []json.RawMessage{flowUser("会话 A")}
+	first := start(ctx, flowPrompt("A", "system", "", history))
+	chatA := waitFor()
+	otherCtx, stopOther := context.WithCancel(ctx)
+	defer stopOther()
+	other := start(otherCtx, Prompt{Text: "无会话请求"})
+	if chatB := waitFor(); chatA.path == chatB.path {
+		t.Fatal("同一账号下不同请求发到了同一个 chat")
+	}
+	waitCtx, stopWaiting := context.WithCancel(ctx)
+	defer stopWaiting()
+	third := start(waitCtx, Prompt{Text: "等待空位"})
+	assertQueued()
+	stopWaiting()
+	if result := collect(third); !errors.Is(result.err, context.Canceled) {
+		t.Fatalf("排队请求没有响应取消：%v", result.err)
+	}
+	stopOther()
+	if result := collect(other); result.err == nil {
+		t.Fatal("被取消的上游请求被记为成功")
+	}
+	// 按测试上游的回复继续；同一会话必须等首轮交付后才能检查父消息。
+	nextHistory := append(history, flowAssistant("answer-1"), flowUser("A 继续"))
+	next := start(ctx, flowPrompt("A", "system", "", nextHistory))
+	assertQueued()
+	close(chatA.release)
+	if result := collect(first); result.err != nil || result.output != "answer-1" {
+		t.Fatalf("取消另一个 chat 干扰了 A：%+v", result)
+	}
+	followup := waitFor()
+	if followup.path != chatA.path {
+		t.Fatalf("续聊发到了不同 chat：%s", followup.path)
+	}
+	// 让另一个已绑定流程先结束，验证两个完成状态各自保存。
+	boundB := start(ctx, flowPrompt("B", "system", "", []json.RawMessage{flowUser("会话 B")}))
+	chatB := waitFor()
+	if chatB.path == chatA.path {
+		t.Fatal("独立会话被绑定到了 A 的 chat")
+	}
+	close(chatB.release)
+	if result := collect(boundB); result.err != nil || result.output != "answer-2" {
+		t.Fatalf("B 未正确完成：%+v", result)
+	}
+	close(followup.release)
+	if result := collect(next); result.err != nil || result.output != "answer-3" {
+		t.Fatalf("续聊未正确完成：%+v", result)
+	}
+	requests, _, _ := fixture.snapshot()
+	if len(requests) != 3 || requests[2].Parent != requests[0].Assistant ||
+		loadFlowSession(t, "A").ParentUUID != requests[2].Assistant || loadFlowSession(t, "B").ParentUUID != requests[1].Assistant {
+		t.Fatalf("续聊父消息未使用当前 chat 的结果：%+v", requests)
+	}
 }
 
 // 同一 session 的配置更新、工具循环和历史分支复用账号/chat；交付前仅保存候选，第二 session 独立。
