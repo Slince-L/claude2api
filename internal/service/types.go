@@ -96,6 +96,8 @@ type Prompt struct {
 	Text                string
 	Images              []string
 	RawRequest          json.RawMessage
+	CacheScope          string
+	SimulatePromptCache bool
 	ForceInline         bool
 	MaxTokens           int
 	Temperature         *float64
@@ -122,16 +124,18 @@ type CompletionResult struct {
 
 // SessionInput 保存请求的可信范围和完整逻辑历史，实际转发文本可仅包含新增轮次。
 type SessionInput struct {
-	Scope         string
-	UserID        string
-	ClientID      string
-	APIKeyID      string
-	Messages      json.RawMessage
-	ConfigHash    string
-	SystemHash    string
-	Release       func()
-	Render        func(json.RawMessage) (string, error)
-	VisibleOutput func(string) string
+	Scope          string
+	UserID         string
+	ClientID       string
+	APIKeyID       string
+	InferenceScope string
+	Messages       json.RawMessage
+	ConfigHash     string
+	SystemHash     string
+	Release        func()
+	Render         func(json.RawMessage) (string, error)
+	VisibleOutput  func(string) string
+	ReplayToolIDs  []string
 }
 
 // CompletionState 只在明确终止后允许成为下一轮的网页父消息。

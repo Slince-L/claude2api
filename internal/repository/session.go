@@ -1,16 +1,26 @@
 package repository
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ErrSessionVersionConflict 表示另一个操作已经修改会话，旧轮次不能覆盖新状态。
 var ErrSessionVersionConflict = errors.New("会话版本已经变化，请重新读取后再提交")
+
+var sessionStorageGrowth atomic.Int64
+
+// SessionStorageGrowth 是进程内已提交的正文增量。释放空间和覆盖写入由后台全量校准。
+func SessionStorageGrowth() int64 {
+	return sessionStorageGrowth.Load()
+}
 
 // ConversationSession 保存逻辑会话的当前绑定和恢复资料；正文不会通过管理列表输出。
 type ConversationSession struct {
@@ -19,6 +29,7 @@ type ConversationSession struct {
 	UserID                    string          `json:"user_id" gorm:"uniqueIndex:idx_session_identity;not null"`
 	LastAPIKeyID              string          `json:"last_api_key_id,omitempty"`
 	ClientSessionID           string          `json:"client_session_id" gorm:"uniqueIndex:idx_session_identity;not null"`
+	InferenceScope            string          `json:"-" gorm:"index"`
 	Generation                int             `json:"generation" gorm:"not null;default:1"`
 	Version                   uint64          `json:"version" gorm:"not null;default:1"`
 	Model                     string          `json:"model"`
@@ -34,10 +45,10 @@ type ConversationSession struct {
 	CandidateGeneration       int             `json:"candidate_generation,omitempty"`
 	CandidateReason           string          `json:"candidate_reason,omitempty"`
 	CandidateReady            bool            `json:"candidate_ready,omitempty"`
-	History                   json.RawMessage `json:"-" gorm:"type:text"`
-	PendingHistory            json.RawMessage `json:"-" gorm:"type:text"`
-	LastAssistant             json.RawMessage `json:"-" gorm:"type:text"`
-	LastResponse              json.RawMessage `json:"-" gorm:"type:text"`
+	History                   json.RawMessage `json:"-" gorm:"type:text;serializer:json"`
+	PendingHistory            json.RawMessage `json:"-" gorm:"type:text;serializer:json"`
+	LastAssistant             json.RawMessage `json:"-" gorm:"type:text;serializer:json"`
+	LastResponse              json.RawMessage `json:"-" gorm:"type:text;serializer:json"`
 	LastFingerprint           string          `json:"-"`
 	PendingFingerprint        string          `json:"-"`
 	State                     string          `json:"state" gorm:"index;not null;default:active"`
@@ -104,7 +115,7 @@ func SaveSession(session *ConversationSession) error {
 	if session == nil {
 		return errors.New("缺少需要保存的会话")
 	}
-	return db.Transaction(func(tx *gorm.DB) error { return saveSession(tx, session, nil) })
+	return saveSession(session, nil)
 }
 
 // SaveSessionVersion 使用预期版本提交，防止后台操作或旧请求覆盖最新会话。
@@ -112,10 +123,25 @@ func SaveSessionVersion(session *ConversationSession, expected uint64) error {
 	if session == nil || session.ID == 0 {
 		return errors.New("会话尚未建立，不能提交已有版本")
 	}
-	return db.Transaction(func(tx *gorm.DB) error { return saveSession(tx, session, &expected) })
+	return saveSession(session, &expected)
 }
 
-func saveSession(tx *gorm.DB, session *ConversationSession, expected *uint64) error {
+func saveSession(session *ConversationSession, expected *uint64) error {
+	var growth int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		return saveSessionTx(tx, session, expected, &growth)
+	})
+	if err == nil {
+		sessionStorageGrowth.Add(growth)
+	}
+	return err
+}
+
+func (session *ConversationSession) payloadSize() int64 {
+	return int64(len(session.History) + len(session.PendingHistory) + len(session.LastAssistant) + len(session.LastResponse))
+}
+
+func saveSessionTx(tx *gorm.DB, session *ConversationSession, expected *uint64, growth *int64) error {
 	if session.ID == 0 {
 		if session.Generation <= 0 {
 			session.Generation = 1
@@ -126,10 +152,11 @@ func saveSession(tx *gorm.DB, session *ConversationSession, expected *uint64) er
 		if session.State == "" {
 			session.State = "active"
 		}
+		*growth = session.payloadSize()
 		return tx.Create(session).Error
 	}
 	var previous ConversationSession
-	if err := tx.First(&previous, session.ID).Error; err != nil {
+	if err := lockRowForUpdate(tx).First(&previous, session.ID).Error; err != nil {
 		return err
 	}
 	if expected != nil && previous.Version != *expected {
@@ -142,6 +169,7 @@ func saveSession(tx *gorm.DB, session *ConversationSession, expected *uint64) er
 		}
 	}
 	session.Version = previous.Version + 1
+	*growth = max(0, session.payloadSize()-previous.payloadSize())
 	return tx.Save(session).Error
 }
 
@@ -186,7 +214,7 @@ func CloseSession(id uint, reason string) error {
 func setSessionState(id uint, state, kind, reason string) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		var session ConversationSession
-		if err := tx.First(&session, id).Error; err != nil {
+		if err := lockRowForUpdate(tx).First(&session, id).Error; err != nil {
 			return err
 		}
 		if err := tx.Model(&session).Updates(map[string]any{"state": state, "last_error": reason, "version": session.Version + 1}).Error; err != nil {
@@ -243,22 +271,36 @@ func RecoverPendingSessions() error {
 	})
 }
 
-// SessionStorageBytes 统计恢复正文占用，供发送前的软容量检查。
+func lockRowForUpdate(tx *gorm.DB) *gorm.DB {
+	if tx.Dialector.Name() == "postgres" {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return tx
+}
+
+// SessionStorageBytes 统计恢复正文占用，只用于启动和后台校准，不在逐轮请求中扫描。
 func SessionStorageBytes() (int64, error) {
+	return SessionStorageBytesContext(context.Background())
+}
+
+func SessionStorageBytesContext(ctx context.Context) (int64, error) {
+	length := payloadLengthSQL
+	query := `SELECT
+		(SELECT COALESCE(SUM(` + length("history") + "+" + length("pending_history") + "+" + length("last_assistant") + "+" + length("last_response") + `), 0) FROM conversation_sessions) +
+		(SELECT COALESCE(SUM(` + length("message") + `), 0) FROM session_nodes) +
+		(SELECT COALESCE(SUM(` + length("replay_output") + "+" + length("usage") + `), 0) FROM session_turns)`
 	var bytes int64
-	err := db.Model(&ConversationSession{}).Select("COALESCE(SUM(COALESCE(length(CAST(history AS BLOB)), 0) + COALESCE(length(CAST(pending_history AS BLOB)), 0) + COALESCE(length(CAST(last_assistant AS BLOB)), 0) + COALESCE(length(CAST(last_response AS BLOB)), 0)), 0)").Scan(&bytes).Error
-	if err != nil {
+	if err := db.WithContext(ctx).Raw(query).Scan(&bytes).Error; err != nil {
 		return 0, fmt.Errorf("统计会话存储失败: %w", err)
 	}
-	var nodeBytes, turnBytes int64
-	if err := db.Model(&SessionNode{}).Select("COALESCE(SUM(length(CAST(message AS BLOB))), 0)").Scan(&nodeBytes).Error; err != nil {
-		return 0, fmt.Errorf("统计消息节点存储失败: %w", err)
-	}
-	if err := db.Model(&SessionTurn{}).Select("COALESCE(SUM(COALESCE(length(CAST(replay_output AS BLOB)), 0) + COALESCE(length(CAST(usage AS BLOB)), 0)), 0)").Scan(&turnBytes).Error; err != nil {
-		return 0, fmt.Errorf("统计轮次存储失败: %w", err)
-	}
-	bytes += nodeBytes + turnBytes
 	return bytes, nil
+}
+
+func payloadLengthSQL(column string) string {
+	if DatabaseDriver() == "postgres" {
+		return "COALESCE(octet_length(" + column + "), 0)"
+	}
+	return "COALESCE(length(CAST(" + column + " AS BLOB)), 0)"
 }
 
 // ListSessionVersions 读取历史网页绑定，供到期清理逐个处理。

@@ -28,6 +28,7 @@ type PublicAccount struct {
 	CooldownUntil    *time.Time                `json:"cooldown_until,omitempty"`
 	LastError        string                    `json:"last_error,omitempty"`
 	Failures         int                       `json:"failures"`
+	EgressProxyID    uint                      `json:"egress_proxy_id"`
 }
 
 func SessionKey(account *repository.Account) string {
@@ -73,6 +74,7 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 		CooldownUntil:    account.CooldownUntil,
 		LastError:        account.LastError,
 		Failures:         account.Failures,
+		EgressProxyID:    account.EgressProxyID,
 	}
 }
 
@@ -140,11 +142,15 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 		return nil, false
 	}
 
-	refreshLockedClient(lease, account, config.Get().Proxy, account.OrgUUID)
-	client := lease.ClaudeAI
-	client.requestContext = nil
-	info, err := client.GetUserInfo()
-	persistSessionKey(account.Email, client, sessionKey)
+	var info *UserInfo
+	// 刷新仍用该账号的出口和锁，但不受生成资格限制：过期或冷却账号也可以重新查询资料。
+	err := refreshLockedClient(lease, account, config.Get().Proxy, account.OrgUUID)
+	if err == nil {
+		client := lease.ClaudeAI
+		client.requestContext = nil
+		info, err = client.GetUserInfo()
+		persistSessionKey(account.Email, client, sessionKey)
+	}
 	if repository.AccountByEmail(account.Email) == nil {
 		return nil, false
 	}

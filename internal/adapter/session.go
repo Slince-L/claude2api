@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"claude2api/internal/middleware"
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -16,23 +17,24 @@ import (
 // 可信网关 Key 可以声明用户身份；其余已认证请求只在接入 Key 自身范围内绑定会话。
 func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *service.Prompt) error {
 	prompt.Context = c.Request.Context()
-	var key string
-	if auth := strings.TrimSpace(c.GetHeader("Authorization")); auth != "" {
-		key = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-	} else {
-		key = c.GetHeader("x-api-key")
-	}
-	credential := repository.APIKeyByValue(key)
+	credential := repository.APIKeyByValue(middleware.RequestAPIKey(c))
 	if credential == nil {
 		return nil
 	}
 	scope := "api-key"
 	userID := "key:" + strconv.FormatInt(credential.ID, 10)
 	auditKeyID := strconv.FormatInt(credential.ID, 10)
+	callerKey := "local:" + auditKeyID
+	trustedUser := false
 	if declaredUser := strings.TrimSpace(c.GetHeader("X-Ikun-User-Id")); credential.TrustedIdentity && credential.GatewayNamespace != "" && declaredUser != "" {
+		trustedUser = true
 		scope, userID = credential.GatewayNamespace, declaredUser
-		if upstreamKeyID := c.GetHeader("X-Ikun-Api-Key-Id"); upstreamKeyID != "" {
+		if upstreamKeyID := strings.TrimSpace(c.GetHeader("X-Ikun-Api-Key-Id")); upstreamKeyID != "" {
+			if !validSessionPart(upstreamKeyID) {
+				return fmt.Errorf("网关密钥标识格式需要检查")
+			}
 			auditKeyID = upstreamKeyID
+			callerKey = "gateway:" + upstreamKeyID
 		}
 	}
 	clientID := strings.TrimSpace(c.GetHeader("X-Claude-Code-Session-Id"))
@@ -48,9 +50,9 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 			SessionID string `json:"session_id"`
 		}
 		_ = json.Unmarshal([]byte(metadata.UserID), &identity)
-		metadataID = identity.SessionID
+		metadataID = strings.TrimSpace(identity.SessionID)
 	} else if pos := strings.LastIndex(metadata.UserID, "_session_"); pos >= 0 {
-		metadataID = metadata.UserID[pos+9:]
+		metadataID = strings.TrimSpace(metadata.UserID[pos+9:])
 	}
 	if clientID != "" && metadataID != "" && clientID != metadataID {
 		return fmt.Errorf("两处会话标识不一致，请检查客户端 session 配置")
@@ -58,14 +60,22 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 	if clientID == "" {
 		clientID = metadataID
 	}
-	if clientID == "" {
+	if clientID == "" && credential.TrustedIdentity && !trustedUser {
+		// 共享的网关 Key 缺少身份时，不按历史猜测它属于哪个用户。
 		return nil
 	}
 	for _, id := range []string{userID, clientID} {
-		if len(id) > 255 || strings.ContainsAny(id, "\r\n\t\x00") {
+		if !validSessionPart(id) {
 			return fmt.Errorf("用户或会话标识格式需要检查")
 		}
 	}
+	if strings.HasPrefix(clientID, service.InferredSessionPrefix) {
+		return fmt.Errorf("请使用客户端自己的会话标识")
+	}
+	identity, _ := json.Marshal([]string{scope, userID, callerKey})
+	identitySum := sha256.Sum256(identity)
+	identityScope := hex.EncodeToString(identitySum[:])
+	prompt.CacheScope = identityScope
 	cleanSystem, _ := flattenContent(req.System)
 	var kept []string
 	for _, line := range strings.Split(cleanSystem, "\n") {
@@ -86,9 +96,13 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 	sum := sha256.Sum256(configBytes)
 	systemSum := sha256.Sum256([]byte(cleanSystem))
 	prompt.Session = &service.SessionInput{Scope: scope, UserID: userID, ClientID: clientID, APIKeyID: auditKeyID, Messages: envelope["messages"], ConfigHash: hex.EncodeToString(sum[:]), SystemHash: hex.EncodeToString(systemSum[:])}
+	if clientID == "" {
+		prompt.Session.InferenceScope = identityScope
+	}
 	if len(cleanTools) == 0 {
 		prompt.Session.VisibleOutput = stripThinkingTags
 	}
+	tools := parseTools(req.Tools)
 	prompt.Session.Render = func(raw json.RawMessage) (string, error) {
 		var messages []anthropicMessage
 		if err := json.Unmarshal(raw, &messages); err != nil {
@@ -98,7 +112,6 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 		if cleanSystem != "" {
 			msgs = append([]Message{{Role: "system", Content: cleanSystem}}, msgs...)
 		}
-		tools := parseTools(req.Tools)
 		if len(tools) > 0 {
 			return buildToolPrompt(msgs, tools, true).Text + toolChoiceInstruction(req.ToolChoice) + "\nContinue with only the next assistant response.", nil
 		}
@@ -109,6 +122,10 @@ func attachAnthropicSession(c *gin.Context, req anthropicRequest, prompt *servic
 		return strings.Join(parts, "\n\n") + "\n\nRespond to the latest user request. Return only the next assistant response.", nil
 	}
 	return nil
+}
+
+func validSessionPart(id string) bool {
+	return len(id) <= 255 && !strings.ContainsAny(id, "\r\n\t\x00")
 }
 
 func deliveredAssistant(prompt service.Prompt, output string) json.RawMessage {
@@ -164,6 +181,9 @@ func parseMessagesToolOutput(raw string) TaggedOutput {
 func sessionToolID(prompt service.Prompt, index int) string {
 	if prompt.Session == nil {
 		return newAnthropicToolID()
+	}
+	if index < len(prompt.Session.ReplayToolIDs) && prompt.Session.ReplayToolIDs[index] != "" {
+		return prompt.Session.ReplayToolIDs[index]
 	}
 	sum := sha256.Sum256(append(prompt.RawRequest, []byte(fmt.Sprintf("%s:%s:%s:%d", prompt.Session.Scope, prompt.Session.UserID, prompt.Session.ClientID, index))...))
 	return "toolu_" + hex.EncodeToString(sum[:16])

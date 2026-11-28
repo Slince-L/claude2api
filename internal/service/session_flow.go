@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -20,38 +21,66 @@ const webRootUUID = "00000000-0000-4000-8000-000000000000"
 func completeSession(model string, prompt Prompt, onText func(string)) (res CompletionResult, runErr error) {
 	releaseAccountCooldowns()
 	settings, input := config.Get(), prompt.Session
+	leaveQueue, err := admitSession(settings)
+	if err != nil {
+		return res, sessionError(429, "%v", err)
+	}
 	ctx := prompt.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(settings.RequestTimeout)*time.Second)
+	defer func() {
+		if res.Finish == nil {
+			cancel()
+			leaveQueue()
+		}
+	}()
+	releaseCapacity, err := reserveSessionCapacity(ctx, int64(len(prompt.RawRequest))*2)
+	if err != nil {
+		return res, err
+	}
+	defer func() {
+		if res.Finish == nil {
+			releaseCapacity()
+		}
+	}()
+	incoming, err := normalizeSessionHistory(input.Messages, prompt.Images, input.Scope+":"+input.UserID)
+	if err != nil {
+		return res, sessionError(400, "%v", err)
+	}
+	if input.InferenceScope != "" {
+		clientID, ambiguous, err := repository.FindInferredSession(input.InferenceScope, incoming, time.Now().UTC())
+		if err != nil {
+			return res, err
+		}
+		if ambiguous {
+			return res, sessionError(409, "这段历史同时对应多个聊天，请让客户端提交会话标识，或新建聊天继续")
+		}
+		if clientID == "" {
+			clientID = InferredSessionPrefix + uuid.NewString()
+		}
+		input.ClientID = clientID
+	}
 	waitCtx, stopWaiting := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
-	release, err := acquireSession(waitCtx, input.Scope+":"+input.UserID+":"+input.ClientID)
+	release, err := acquireSession(waitCtx, sessionLockKey(input.Scope, input.UserID, input.ClientID))
 	stopWaiting()
 	if err != nil {
-		cancel()
 		return res, sessionError(429, "会话等待超时，请稍后重试: %v", err)
 	}
-	input.Release = func() { release(); cancel() }
+	input.Release = func() { release(); cancel(); leaveQueue(); releaseCapacity() }
 	defer func() {
 		if res.Finish == nil {
 			input.Release()
 		}
 	}()
-	if err = checkSessionCapacity(int64(len(prompt.RawRequest)) * 2); err != nil {
-		return res, err
-	}
-	incoming, err := normalizeSessionHistory(input.Messages, prompt.Images, input.Scope+":"+input.UserID)
-	if err != nil {
-		return res, sessionError(400, "%v", err)
-	}
 	fingerprint := sessionRequestFingerprint(model, prompt, incoming)
 	session, err := repository.FindSession(input.Scope, input.UserID, input.ClientID)
 	if err != nil {
 		return res, err
 	}
 	if session == nil {
-		session = &repository.ConversationSession{Scope: input.Scope, UserID: input.UserID, ClientSessionID: input.ClientID, State: "new", Generation: 1}
+		session = &repository.ConversationSession{Scope: input.Scope, UserID: input.UserID, ClientSessionID: input.ClientID, InferenceScope: input.InferenceScope, State: "new", Generation: 1}
 	}
 	if session.State == "closed" {
 		return res, sessionError(409, "此会话已由管理员结束，请新建客户端会话")
@@ -69,20 +98,20 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 			return res, err
 		}
 	}
-	slotCtx, stopSlot := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
-	defer stopSlot()
-	select {
-	case sessionSlots <- struct{}{}:
-	case <-slotCtx.Done():
-		return res, sessionError(429, "上游排队超时，请重试")
-	}
-	defer func() { <-sessionSlots }()
 	tried := map[uint]bool{}
 	forceReplacement := expired
 	replacementReason := "new_session"
 	if expired {
 		replacementReason = "expired_rebound"
 	}
+	var releaseAttempt func()
+	endAttempt := func() {
+		if releaseAttempt != nil {
+			releaseAttempt()
+			releaseAttempt = nil
+		}
+	}
+	defer endAttempt()
 	for attempt := 0; attempt <= settings.RetryCount; attempt++ {
 		account, candidate, selectErr := selectBoundAccount(session, model, tried, forceReplacement, replacementReason)
 		if selectErr != nil {
@@ -100,22 +129,29 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		if lockErr != nil {
 			return res, sessionError(429, "账号繁忙，请稍后重试: %v", lockErr)
 		}
+		releaseAttempt = lease.Unlock
 		orgUUID := session.OrgUUID
 		if candidate {
 			orgUUID = session.CandidateOrgUUID
 			if orgUUID == "" {
-				lease.Unlock()
 				return res, failBoundRequest(session, errors.New("旧候选缺少组织记录，请保留会话并核对候选所属组织"), 409)
 			}
 		}
 		account, runErr = prepareAccountClient(lease, account, settings.Proxy, model, orgUUID)
 		if runErr != nil {
-			lease.Unlock()
 			return res, failBoundRequest(session, runErr, 429)
 		}
+		slotCtx, stopSlot := context.WithTimeout(ctx, time.Duration(settings.SessionQueueTimeout)*time.Second)
+		releaseSlot, slotErr := sessionSlots.acquire(slotCtx)
+		stopSlot()
+		if slotErr != nil {
+			return res, sessionError(429, "上游排队超时，请重试")
+		}
+		releaseAttempt = func() { releaseSlot(); lease.Unlock() }
 		client := lease.ClaudeAI
 		client.requestContext = ctx
 		status := 0
+		createdChat := false
 		if !lease.ready {
 			runErr = client.WarmUp()
 			if runErr == nil {
@@ -132,6 +168,7 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 			var missing *ConversationMissingError
 			if errors.As(runErr, &missing) {
 				_, runErr = client.CreateConversationWithID(strings.TrimSuffix(model, "-thinking"), strings.HasSuffix(model, "-thinking"), convID)
+				createdChat = runErr == nil
 			}
 			if runErr == nil {
 				_ = found
@@ -154,6 +191,10 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		if runErr == nil && turn != nil && (turn.Status == "pending" || turn.Status == "uncertain") {
 			status, res.Usage, runErr = recoverSessionTurn(client, convID, turn, prompt)
 		}
+		if runErr == nil && turn != nil && turn.Status == "completed" && input.VisibleOutput == nil {
+			// 重试可以变更流式开关等非业务字段；工具 ID 以首次交付时保存的为准。
+			input.ReplayToolIDs, runErr = deliveredSessionToolIDs(turn)
+		}
 		if runErr == nil && turn != nil && (turn.Status == "completed" || turn.Status == "generated") {
 			_ = json.Unmarshal(turn.Usage, &res.Usage)
 			res.StatusCode = 200
@@ -164,10 +205,14 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 				onText(turn.ReplayOutput)
 			}
 		} else if runErr == nil {
-			parent, offset, route, routeErr := selectSessionParent(session.ID, generation, incoming, input, model)
+			checkpoint, routeErr := selectSessionParent(session.ID, generation, incoming, input, model)
 			if routeErr != nil {
 				runErr = routeErr
 			} else {
+				parent, offset, headID, route := webRootUUID, 0, uint(0), "branch_created"
+				if checkpoint != nil {
+					parent, offset, headID, route = checkpoint.AssistantUUID, checkpoint.OutputDepth, checkpoint.OutputHeadID, "continue"
+				}
 				text := prompt.Text
 				if input.Render != nil {
 					text, runErr = input.Render(marshalHistory(incoming[offset:]))
@@ -180,7 +225,7 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 					files, runErr = client.UploadFile(images)
 				}
 				if runErr == nil {
-					head, headErr := repository.SaveSessionHistory(session.ID, incoming)
+					head, headErr := repository.AppendSessionHistory(session.ID, headID, incoming[offset:])
 					runErr = headErr
 					if runErr == nil {
 						turn = &repository.SessionTurn{SessionID: session.ID, Generation: generation, RequestFingerprint: fingerprint, InputHeadID: head.ID, ParentUUID: parent, SystemHash: input.SystemHash, Model: model, PromptHash: webPromptHash(text), Status: "pending"}
@@ -191,6 +236,7 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 						runErr = saveCurrentSession(session)
 					}
 					if runErr == nil {
+						slog.Debug("[会话] 网页转发", "binding_id", session.ID, "route", route, "matched_messages", offset, "new_messages", len(incoming)-offset, "prompt_bytes", len(text), "new_chat", createdChat)
 						request := prompt
 						request.Context = ctx
 						request.Text = text
@@ -228,7 +274,12 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 							}
 						}
 						if saveErr := repository.SaveSessionTurn(turn); saveErr != nil {
-							runErr = saveErr
+							// 轮次保存失败不能掩盖真实上游限流，否则账号不会进入冷却。
+							if upstreamRateLimit(runErr) == nil {
+								runErr = saveErr
+							} else {
+								slog.Error("[会话] 上游限流后的轮次暂未保存", "session_id", session.ID, "turn_id", turn.ID)
+							}
 						}
 						if runErr == nil && route == "branch_created" && !candidate {
 							_ = sessionEvent(session, route, "客户端历史或指令采用原 chat 内隔离分支", account.ID, account.ID)
@@ -242,7 +293,7 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 				res.Usage.Account = account.Email
 			}
 			persistSessionKey(account.Email, client, SessionKey(account))
-			lease.Unlock()
+			endAttempt()
 			res.StatusCode = 200
 			res.Finish = sessionFinish(session, turn, account, candidate, input, model, res.Usage, output.String())
 			return res, nil
@@ -251,11 +302,9 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		limited := upstreamRateLimit(runErr)
 		if limited != nil {
 			if saveErr := coolAccount(account, lease, runErr); saveErr != nil {
-				lease.Unlock()
 				return res, failBoundRequest(session, saveErr, 503)
 			}
 		}
-		lease.Unlock()
 		if status == 0 {
 			var completion *CompletionError
 			if errors.As(runErr, &completion) {
@@ -267,39 +316,37 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		if errors.As(runErr, &missing) || (status == 404 || status == 410) {
 			// completion 的 404 也必须只读确认，不能把其他资源问题当成 chat 已丢失。
 			if !errors.As(runErr, &missing) {
-				lease.Lock()
-				if _, prepareErr := prepareAccountClient(lease, account, settings.Proxy, model, account.OrgUUID); prepareErr != nil {
-					lease.Unlock()
-					return res, failBoundRequest(session, prepareErr, 429)
-				}
-				client = lease.ClaudeAI
-				client.requestContext = ctx
+				// 保持同一账号锁与原组织，查到限流时先登记冷却再释放槽位。
 				_, checkErr := client.GetConversation(convID)
 				if upstreamRateLimit(checkErr) != nil {
 					if saveErr := coolAccount(account, lease, checkErr); saveErr != nil {
-						lease.Unlock()
 						return res, failBoundRequest(session, saveErr, 503)
 					}
-					lease.Unlock()
 					return res, failBoundRequest(session, checkErr, 429)
 				}
-				lease.Unlock()
 				if !errors.As(checkErr, &missing) {
 					return res, failBoundRequest(session, runErr, status)
 				}
 			}
 			if output.Len() == 0 && !candidate {
+				endAttempt()
 				forceReplacement = true
 				replacementReason = "chat_recreated"
 				runErr = nil
 				continue
 			}
 		}
-		if (status == 401 || (limited != nil && limited.UpstreamStage == "completion") || strings.Contains(runErr.Error(), "account_session_invalid")) && output.Len() == 0 {
+		canMigrate := status == 401 || strings.Contains(runErr.Error(), "account_session_invalid")
+		if limited != nil {
+			// 查询/上传等阶段的限流不会触发本轮迁移，即使错误文案包含其他失败原因。
+			canMigrate = limited.UpstreamStage == "completion"
+		}
+		if canMigrate && output.Len() == 0 {
 			if limited == nil {
 				markSessionAccountFailure(account, status, runErr)
 			}
-			if status == 429 {
+			endAttempt()
+			if limited != nil {
 				_ = sessionEvent(session, "account_rate_limited", "网页生成上游返回 429，原账号进入冷却并暂停调度", account.ID, 0)
 			} else {
 				_ = sessionEvent(session, "account_unavailable", "原账号登录已失效，准备在可用账号恢复会话", account.ID, 0)
@@ -328,6 +375,32 @@ func completeSession(model string, prompt Prompt, onText func(string)) (res Comp
 		return res, failBoundRequest(session, runErr, status)
 	}
 	return res, failBoundRequest(session, errors.New("可用重试次数已用完，原绑定和恢复资料已保留"), 502)
+}
+
+func deliveredSessionToolIDs(turn *repository.SessionTurn) ([]string, error) {
+	if turn.OutputHeadID == 0 {
+		return nil, nil
+	}
+	raw, err := repository.LoadSessionMessage(turn.SessionID, turn.OutputHeadID)
+	if err != nil {
+		return nil, err
+	}
+	var message struct {
+		Content []struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &message); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, block := range message.Content {
+		if block.Type == "tool_use" {
+			ids = append(ids, block.ID)
+		}
+	}
+	return ids, nil
 }
 
 func sessionRequestFingerprint(model string, prompt Prompt, incoming []json.RawMessage) string {
@@ -413,24 +486,24 @@ func selectBoundAccount(session *repository.ConversationSession, model string, t
 	return account, true, nil
 }
 
-func selectSessionParent(sessionID uint, generation int, messages []json.RawMessage, input *SessionInput, model string) (string, int, string, error) {
+func selectSessionParent(sessionID uint, generation int, messages []json.RawMessage, input *SessionInput, model string) (*repository.SessionTurn, error) {
 	matches, err := repository.FindMatchingTurns(sessionID, generation, messages, input.SystemHash, model)
 	if err != nil {
-		return "", 0, "", err
+		return nil, err
 	}
 	if len(matches) == 0 {
-		return webRootUUID, 0, "branch_created", nil
+		return nil, nil
 	}
 	best := matches[0]
 	for _, match := range matches[1:] {
 		if match.OutputDepth == best.OutputDepth && match.AssistantUUID != best.AssistantUUID {
-			return "", 0, "", sessionError(409, "历史对应多个网页分支，请明确选择分支或新建客户端会话")
+			return nil, sessionError(409, "历史对应多个网页分支，请明确选择分支或新建客户端会话")
 		}
 	}
 	if best.OutputDepth >= len(messages) {
-		return "", 0, "", sessionError(409, "本轮没有新增消息，请继续提问或重试原请求")
+		return nil, sessionError(409, "本轮没有新增消息，请继续提问或重试原请求")
 	}
-	return best.AssistantUUID, best.OutputDepth, "continue", nil
+	return &best, nil
 }
 
 func seedLegacySession(session *repository.ConversationSession, input *SessionInput) error {
@@ -461,39 +534,46 @@ func seedLegacySession(session *repository.ConversationSession, input *SessionIn
 func sessionFinish(session *repository.ConversationSession, turn *repository.SessionTurn, account *repository.Account, candidate bool, input *SessionInput, model string, usage *repository.UsageRecord, raw string) func(json.RawMessage, string, error) error {
 	return func(assistant json.RawMessage, _ string, deliveryErr error) error {
 		defer input.Release()
-		if deliveryErr != nil {
-			return failBoundRequest(session, deliveryErr, 502)
-		}
-		out, err := repository.AppendSessionHistory(session.ID, turn.InputHeadID, []json.RawMessage{assistant})
-		if err != nil {
-			return err
-		}
-		turn.OutputHeadID = out.ID
-		turn.Status = "completed"
-		if input.VisibleOutput != nil {
-			var message struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
+		if turn.Status == "completed" {
+			// 重放不改写交付检查点；仅补交尚未晋升的候选绑定。
+			if !candidate || deliveryErr != nil {
+				return nil
 			}
-			if err := json.Unmarshal(assistant, &message); err != nil {
+		} else {
+			if deliveryErr != nil {
+				return failBoundRequest(session, deliveryErr, 502)
+			}
+			out, err := repository.AppendSessionHistory(session.ID, turn.InputHeadID, []json.RawMessage{assistant})
+			if err != nil {
 				return err
 			}
-			var visible strings.Builder
-			for _, block := range message.Content {
-				if block.Type == "text" {
-					visible.WriteString(block.Text)
+			turn.OutputHeadID = out.ID
+			turn.Status = "completed"
+			if input.VisibleOutput != nil {
+				var message struct {
+					Content []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
 				}
+				if err := json.Unmarshal(assistant, &message); err != nil {
+					return err
+				}
+				var visible strings.Builder
+				for _, block := range message.Content {
+					if block.Type == "text" {
+						visible.WriteString(block.Text)
+					}
+				}
+				// 裁剪后的历史仍可重放，但不能把网页未交付的尾部带入下一轮；在原 chat 内另起分支。
+				turn.Detached = visible.String() != input.VisibleOutput(raw)
 			}
-			// 裁剪后的历史仍可重放，但不能把网页未交付的尾部带入下一轮；在原 chat 内另起分支。
-			turn.Detached = visible.String() != input.VisibleOutput(raw)
-		}
-		turn.LastError = ""
-		turn.ReplayOutput = raw
-		turn.Usage, _ = json.Marshal(usage)
-		if err = repository.SaveSessionTurn(turn); err != nil {
-			return err
+			turn.LastError = ""
+			turn.ReplayOutput = raw
+			turn.Usage, _ = json.Marshal(usage)
+			if err := repository.SaveSessionTurn(turn); err != nil {
+				return err
+			}
 		}
 		oldAccount := session.AccountID
 		reason := "continue"
@@ -526,7 +606,7 @@ func sessionFinish(session *repository.ConversationSession, turn *repository.Ses
 		session.LastResponse = nil
 		session.LastFingerprint = turn.RequestFingerprint
 		session.PendingFingerprint = ""
-		if err = saveCurrentSession(session); err != nil {
+		if err := saveCurrentSession(session); err != nil {
 			return err
 		}
 		if reason != "continue" {

@@ -133,10 +133,7 @@ func PoolCredentialValid(credential string) bool {
 // 管理密码不再作为请求头凭据使用，避免密码泄露后直接白拿全部模型额度。
 func APIKey() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		token := bearerToken(c.GetHeader("Authorization"))
-		if token == "" {
-			token = strings.TrimSpace(c.GetHeader("x-api-key"))
-		}
+		token := RequestAPIKey(c)
 		if token != "" && repository.ValidateAPIKey(token) {
 			c.Next()
 			return
@@ -150,6 +147,13 @@ func APIKey() gin.HandlerFunc {
 			"error": gin.H{"message": "无效的 API 密钥", "type": "invalid_request_error"},
 		})
 	}
+}
+
+func RequestAPIKey(c *gin.Context) string {
+	if token := bearerToken(c.GetHeader("Authorization")); token != "" {
+		return token
+	}
+	return strings.TrimSpace(c.GetHeader("x-api-key"))
 }
 
 // bearerToken 解析 Bearer token。

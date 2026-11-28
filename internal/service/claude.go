@@ -44,19 +44,16 @@ type ClaudeAI struct {
 }
 
 // NewClaudeAI 构造 Claude Web 客户端。
-func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeAI {
+func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) (*ClaudeAI, error) {
 	jar, _ := cookiejar.New(nil)
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
 		tlsclient.WithClientProfile(profiles.Chrome_146),
 		tlsclient.WithTimeoutSeconds(300),
 		tlsclient.WithCookieJar(jar),
-		tlsclient.WithInsecureSkipVerify(),
+		tlsclient.WithProxyUrl(proxy),
 	)
 	if err != nil {
-		client, _ = tlsclient.NewHttpClient(tlsclient.NewNoopLogger())
-	}
-	if proxy != "" {
-		_ = client.SetProxy(proxy)
+		return nil, errors.New("无法初始化上游连接，请检查出口配置")
 	}
 	if u, parseErr := url.Parse(claudeAIBaseURL); parseErr == nil {
 		client.SetCookies(u, []*fhttp.Cookie{{Name: "sessionKey", Value: sessionKey, Domain: "claude.ai"}})
@@ -65,7 +62,7 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 	if len(orgUUID) > 0 {
 		claudeAI.orgUUID = orgUUID[0]
 	}
-	return claudeAI
+	return claudeAI, nil
 }
 
 // LatestSessionKey 返回 jar 里最新的 sessionKey（若上游续期过会与初始值不同），

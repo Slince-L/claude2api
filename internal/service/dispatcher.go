@@ -1,9 +1,11 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -30,12 +32,12 @@ type accountClient struct {
 }
 
 // clientFor 只获取稳定账号锁；客户端资料必须由持锁者更新，避免同账号出现两把锁。
-func clientFor(acct *repository.Account, proxy string) *accountClient {
+func clientFor(acct *repository.Account, _ string) *accountClient {
 	apiIndexLock.Lock()
 	defer apiIndexLock.Unlock()
 	client := apiClients[acct.Email]
 	if client == nil {
-		client = &accountClient{ClaudeAI: NewClaudeAI(SessionKey(acct), proxy, acct.Email, acct.OrgUUID), sessionKey: SessionKey(acct), proxy: proxy}
+		client = &accountClient{}
 		apiClients[acct.Email] = client
 	}
 	return client
@@ -43,31 +45,58 @@ func clientFor(acct *repository.Account, proxy string) *accountClient {
 
 // prepareAccountClient 在账号锁内重读资格，并按本次绑定组织准备客户端。
 func prepareAccountClient(lease *accountClient, account *repository.Account, proxy, model, orgUUID string) (*repository.Account, error) {
+	current, err := checkLockedAccount(lease, account.ID, model)
+	if err != nil {
+		return nil, err
+	}
+	if orgUUID == "" {
+		orgUUID = current.OrgUUID
+	}
+	if err := refreshLockedClient(lease, current, proxy, orgUUID); err != nil {
+		return nil, err
+	}
+	// 本轮使用的组织快照不能被账号默认组织刷新影响。
+	current.OrgUUID = orgUUID
+	return current, nil
+}
+
+// checkLockedAccount 复核生成和镜像共用的账号状态，调用方须持有账号锁。
+func checkLockedAccount(lease *accountClient, accountID uint, model string) (*repository.Account, error) {
 	if err := repository.ReleaseAccountCooldowns(time.Now().UTC()); err != nil {
 		return nil, sessionError(503, "账号状态暂无法读取，请检查数据库: %v", err)
 	}
-	current := repository.AccountByID(account.ID)
+	current := repository.AccountByID(accountID)
 	if !AccountUsable(current) || lease.blockedUntil.After(time.Now().UTC()) {
 		return nil, sessionError(429, "账号正在冷却或暂不可用，请等待恢复")
 	}
 	if model != "" && !AccountSupportsModel(current, model) {
 		return nil, sessionError(400, "账号当前订阅不支持模型 %s", model)
 	}
-	if orgUUID == "" {
-		orgUUID = current.OrgUUID
-	}
-	refreshLockedClient(lease, current, proxy, orgUUID)
-	// 本轮使用的组织快照不能被账号默认组织刷新影响。
-	current.OrgUUID = orgUUID
 	return current, nil
 }
 
-// refreshLockedClient 只替换锁内的客户端，账号锁本身在刷新、冷却和组织切换期间保持稳定。
-func refreshLockedClient(lease *accountClient, account *repository.Account, proxy, orgUUID string) {
-	if lease.ClaudeAI == nil || lease.sessionKey != SessionKey(account) || lease.proxy != proxy || lease.orgUUID != orgUUID {
-		lease.ClaudeAI = NewClaudeAI(SessionKey(account), proxy, account.Email, orgUUID)
-		lease.sessionKey, lease.proxy, lease.ready = SessionKey(account), proxy, false
+// refreshLockedClient 在账号锁内更新凭据、组织与出口。显式绑定的出口不可用时不使用全局代理或直连。
+func refreshLockedClient(lease *accountClient, account *repository.Account, proxy, orgUUID string) error {
+	if account.EgressProxyID != 0 {
+		var err error
+		proxy, err = ResolveAccountEgress(account)
+		if err != nil {
+			return &CompletionError{StatusCode: http.StatusBadGateway, Err: err}
+		}
 	}
+	key := SessionKey(account)
+	if lease.ClaudeAI != nil && lease.sessionKey == key && lease.proxy == proxy && lease.orgUUID == orgUUID {
+		return nil
+	}
+	client, err := NewClaudeAI(key, proxy, account.Email, orgUUID)
+	if err != nil {
+		return &CompletionError{StatusCode: http.StatusBadGateway, Err: err}
+	}
+	if lease.ClaudeAI != nil {
+		lease.ClaudeAI.client.CloseIdleConnections()
+	}
+	lease.ClaudeAI, lease.sessionKey, lease.proxy, lease.ready = client, key, proxy, false
+	return nil
 }
 
 // pickAPIAccount 只轮询合格且不在本轮排除集合中的账号，临时冷却不销毁账号锁。
@@ -116,7 +145,7 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 	}
 	tried := map[uint]bool{}
 	var lastErr error
-	for attempt := 0; attempt <= retries; attempt++ {
+	for attempt := 0; attempt <= retries; {
 		account := pickAPIAccount(reqModel, tried)
 		if account == nil {
 			break
@@ -125,6 +154,12 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 		lease := clientFor(account, settings.Proxy)
 		lease.Lock()
 		current, err := prepareAccountClient(lease, account, settings.Proxy, reqModel, "")
+		var completion *CompletionError
+		// 出口无效时未向上游发出请求，跳过该账号，不消耗实际调用的重试额度。
+		if !errors.As(err, &completion) || completion.StatusCode != http.StatusBadGateway {
+			attempt++
+		}
+		res = CompletionResult{Account: account.Email}
 		if err == nil {
 			res, err = completeStatelessAttempt(lease, current, reqModel, prompt, wrappedOnText)
 		}
@@ -139,7 +174,6 @@ func completeStateless(reqModel string, prompt Prompt, onText func(string)) (Com
 			return res, nil
 		}
 		lastErr = err
-		var completion *CompletionError
 		if errors.As(err, &completion) {
 			res.StatusCode = completion.StatusCode
 		}
@@ -199,11 +233,17 @@ func completeStatelessAttempt(lease *accountClient, account *repository.Account,
 				defer func() { <-delConvSem }()
 				lease.Lock()
 				defer lease.Unlock()
-				if AccountUsable(repository.AccountByID(account.ID)) && !lease.blockedUntil.After(time.Now().UTC()) {
-					if deleteErr := client.DeleteConversation(convID); upstreamRateLimit(deleteErr) != nil {
-						if saveErr := coolAccount(account, lease, deleteErr); saveErr != nil {
-							slog.Error("[账号冷却] 清理限流暂未保存", "err", saveErr)
-						}
+				// 删会话仍使用原组织，但需要重新检查冷却和出口，避免沿用已改绑的旧连接。
+				current, prepareErr := prepareAccountClient(lease, account, config.Get().Proxy, "", account.OrgUUID)
+				if prepareErr != nil {
+					return
+				}
+				deleteCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				lease.ClaudeAI.requestContext = deleteCtx
+				if deleteErr := lease.ClaudeAI.DeleteConversation(convID); upstreamRateLimit(deleteErr) != nil {
+					if saveErr := coolAccount(current, lease, deleteErr); saveErr != nil {
+						slog.Error("[账号冷却] 清理限流暂未保存", "err", saveErr)
 					}
 				}
 			default:

@@ -4,3 +4,7 @@ data
 config.yaml
 sessionKey.txt
 *.exe
+.env
+.env.*
+secrets
+credentials

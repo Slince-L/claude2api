@@ -48,6 +48,7 @@
           <button class="nav-item" data-page="overview">数据概览</button>
           <button class="nav-item" data-page="pool">号池选择</button>
           <button class="nav-item active" data-page="accounts">账号管理</button>
+          <button class="nav-item" data-page="egress">出口管理</button>
           <button class="nav-item" data-page="sessions">会话管理</button>
           <button class="nav-item" data-page="keys">密钥管理</button>
           <button class="nav-item" data-page="api">API 文档</button>
@@ -79,7 +80,7 @@
           </div>
           <p class="overview-status" id="overview-status" role="status"></p>
           <div class="overview-metrics" id="overview-metrics"></div>
-          <p class="overview-note">总量 = 输入 + 回答与工具 + 可见思考。新请求按完整逻辑历史和工具内容估算，流式与非流式使用同一规则；历史记录保留原统计口径。图片、缓存和隐藏思考未计入，不代表 Claude 官方用量。</p>
+          <p class="overview-note">总量 = 输入 + 回答与工具 + 可见思考。模拟缓存属于输入的一部分，不重复计入总量，也不代表 Claude 官方用量。</p>
           <div class="overview-grid">
             <section class="overview-card overview-trend">
               <div class="overview-card-head"><h3>用量趋势</h3><span>估算 Token · 请求数</span></div>
@@ -221,6 +222,7 @@
                   <th>邮箱</th>
                   <th>状态</th>
                   <th>套餐</th>
+                  <th>出口</th>
                   <th class="account-usage-cell">5 小时用量</th>
                   <th class="account-usage-cell">7 天用量</th>
                   <th>创建日期</th>
@@ -231,7 +233,7 @@
               </thead>
               <tbody id="acc-body">
                 <tr>
-                  <td colspan="10" class="empty">加载中…</td>
+                  <td colspan="11" class="empty">加载中…</td>
                 </tr>
               </tbody>
             </table>
@@ -247,6 +249,20 @@
                 <option value="100">100</option>
               </select>
             </label>
+          </div>
+        </section>
+        <section class="page hidden" id="page-egress">
+          <header class="page-head"><h2>出口管理</h2></header>
+          <div class="toolbar">
+            <button type="button" id="egress-add" class="btn btn-primary">添加出口</button>
+            <button type="button" id="egress-refresh" class="btn">刷新</button>
+            <span id="egress-status" class="cfg-hint" role="status"></span>
+          </div>
+          <div class="table-area">
+            <table class="acc-table">
+              <thead><tr><th>名称</th><th>代理地址</th><th>已绑定账号</th><th>出口 IP</th><th>操作</th></tr></thead>
+              <tbody id="egress-body"></tbody>
+            </table>
           </div>
         </section>
         <section class="page hidden sessions-page" id="page-sessions">
@@ -612,6 +628,8 @@
                 <label class="field">空闲保留（小时）<input id="cfg-session_retention_hours" type="number" min="1" class="inp" placeholder="168（7 天）" /></label>
                 <label class="field">排队最长等待（秒）<input id="cfg-session_queue_timeout_seconds" type="number" min="1" class="inp" placeholder="30" /></label>
                 <label class="field">等待队列上限<input id="cfg-session_queue_limit" type="number" min="1" class="inp" placeholder="8" /></label>
+                <label class="field">生成并发槽位<input id="cfg-session_concurrency" type="number" min="1" max="32" class="inp" placeholder="4" /></label>
+                <label class="field">Messages 模拟缓存<select id="cfg-simulate_prompt_cache"><option value="false">关闭</option><option value="true">开启（本地估算）</option></select></label>
                 <label class="field">单轮最长请求（秒）<input id="cfg-request_timeout_seconds" type="number" min="30" class="inp" placeholder="300" /></label>
                 <label class="field">历史存储上限（MiB）<input id="cfg-session_storage_limit_mb" type="number" min="16" class="inp" placeholder="512" /></label>
               </div>
@@ -660,6 +678,20 @@
 
         </section>
       </main>
+    <dialog id="egress-dialog" class="modal egress-dialog" aria-labelledby="egress-dialog-title">
+      <form id="egress-form">
+        <div class="modal-head"><h2 class="modal-title" id="egress-dialog-title"></h2><button id="egress-close" type="button" class="btn-link modal-x" aria-label="关闭出口设置">×</button></div>
+        <div class="modal-body egress-fields">
+          <div id="egress-edit-fields" class="egress-fields">
+            <label class="field">名称<input id="egress-name" class="inp" maxlength="100" autocomplete="off" /></label>
+            <label class="field">代理地址<input id="egress-url" class="inp" type="password" maxlength="2048" autocomplete="new-password" /></label>
+          </div>
+          <label id="egress-account-field" class="field hidden">出口<select id="egress-account-select" class="inp" data-native-select></select></label>
+          <div id="egress-form-status" class="cfg-hint" role="status"></div>
+          <div class="modal-actions"><button id="egress-save" type="submit" class="btn btn-primary">保存</button></div>
+        </div>
+      </form>
+    </dialog>
     <dialog id="version-dialog" class="modal modal-lg version-dialog" aria-labelledby="version-dialog-title">
       <div class="modal-head">
         <h2 class="modal-title" id="version-dialog-title">版本更新</h2>
@@ -771,6 +803,7 @@
     <script src="/static/vendor-tom-select.js"></script>
     <script src="/static/vendor-marked.js"></script>
     <script src="/static/overview.js"></script>
+    <script src="/static/egress.js"></script>
     <script src="/static/sessions.js"></script>
     <script src="/static/app.js"></script>
   </body>

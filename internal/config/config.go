@@ -26,7 +26,9 @@ const (
 	// DefaultSessionDays 是登录 Cookie 的默认有效天数。
 	DefaultSessionDays = 30
 	// MaxSessionDays 是登录 Cookie 的有效天数上限。
-	MaxSessionDays = 365
+	MaxSessionDays            = 365
+	DefaultSessionConcurrency = 4
+	MaxSessionConcurrency     = 32
 )
 
 // Settings 是运行时配置。
@@ -47,6 +49,8 @@ type Settings struct {
 	SessionRetentionHours      int    `json:"session_retention_hours" yaml:"session_retention_hours"`
 	SessionQueueTimeout        int    `json:"session_queue_timeout_seconds" yaml:"session_queue_timeout_seconds"`
 	SessionQueueLimit          int    `json:"session_queue_limit" yaml:"session_queue_limit"`
+	SessionConcurrency         int    `json:"session_concurrency" yaml:"session_concurrency"`
+	SimulatePromptCache        bool   `json:"simulate_prompt_cache" yaml:"simulate_prompt_cache"`
 	RequestTimeout             int    `json:"request_timeout_seconds" yaml:"request_timeout_seconds"`
 	StorageLimitMB             int    `json:"session_storage_limit_mb" yaml:"session_storage_limit_mb"`
 }
@@ -77,7 +81,7 @@ func Load() {
 	}
 	configPath = filepath.Join(baseDir, "config.yaml")
 	ensureConfig(configPath)
-	current = Settings{WebHost: "127.0.0.1", WebPort: 8787, WebUCHost: "localhost", SessionDays: DefaultSessionDays, StatusCheckIntervalSeconds: MinStatusCheckSeconds, ChatDelete: true, MaxChatHistoryLength: DefaultMaxChatHistoryLength}
+	current = Settings{WebHost: "127.0.0.1", WebPort: 8787, WebUCHost: "localhost", SessionDays: DefaultSessionDays, StatusCheckIntervalSeconds: MinStatusCheckSeconds, ChatDelete: true, MaxChatHistoryLength: DefaultMaxChatHistoryLength, SessionEnabled: true}
 	data, _ := os.ReadFile(configPath)
 	_ = yaml.Unmarshal(data, &current)
 	normalize(&current)
@@ -115,7 +119,7 @@ func normalize(s *Settings) {
 	if s.SessionDays > MaxSessionDays {
 		s.SessionDays = MaxSessionDays
 	}
-	// 兼容旧配置：新会话能力默认关闭，其余配置缺失时使用小服务器起步值。
+	// 旧配置明确关闭的会话开关仍然有效；缺失的限额使用小服务器起步值。
 	if s.SessionRetentionHours <= 0 {
 		s.SessionRetentionHours = 168
 	}
@@ -128,6 +132,10 @@ func normalize(s *Settings) {
 	if s.SessionQueueLimit > 128 {
 		s.SessionQueueLimit = 128
 	}
+	if s.SessionConcurrency <= 0 {
+		s.SessionConcurrency = DefaultSessionConcurrency
+	}
+	s.SessionConcurrency = min(s.SessionConcurrency, MaxSessionConcurrency)
 	if s.RequestTimeout <= 0 {
 		s.RequestTimeout = 300
 	}
@@ -228,6 +236,10 @@ func Update(patch map[string]any) Settings {
 			current.SessionQueueTimeout = mustAtoi(v)
 		case "session_queue_limit":
 			current.SessionQueueLimit = mustAtoi(v)
+		case "session_concurrency":
+			current.SessionConcurrency = mustAtoi(v)
+		case "simulate_prompt_cache":
+			current.SimulatePromptCache = mustBool(v)
 		case "request_timeout_seconds":
 			current.RequestTimeout = mustAtoi(v)
 		case "session_storage_limit_mb":

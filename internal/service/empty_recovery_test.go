@@ -35,7 +35,10 @@ func TestEmptyOutputRecoveryIsBounded(t *testing.T) {
 				fmt.Fprintf(w, "data: {\"type\":\"message_start\",\"message\":{\"uuid\":\"assistant-%d\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":%s}}\n\ndata: {\"type\":\"content_block_stop\"}\n\ndata: {\"type\":\"message_stop\"}\n\n", calls, encoded)
 			}))
 			defer server.Close()
-			client := NewClaudeAI("fixture-session", "", "fixture")
+			client, err := NewClaudeAI("fixture-session", "", "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
 			target, _ := url.Parse(server.URL)
 			client.client.AddPreRequestHook(func(req *fhttp.Request) error {
 				req.URL.Scheme = target.Scheme

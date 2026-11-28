@@ -12,6 +12,7 @@ type Account struct {
 	ID               uint              `json:"-" gorm:"primaryKey"`
 	Email            string            `json:"email" gorm:"uniqueIndex;not null"`
 	OrgUUID          string            `json:"org_uuid" gorm:"column:org_uuid"`
+	EgressProxyID    uint              `json:"-" gorm:"not null;default:0;index"`
 	Cookies          map[string]string `json:"-" gorm:"serializer:json"`
 	Status           string            `json:"status,omitempty"`
 	Disabled         bool              `json:"disabled" gorm:"not null;default:false"`
@@ -112,7 +113,7 @@ func UpdateAccount(email string, mutate func(*Account)) bool {
 		return false
 	}
 	mutate(a)
-	return db.Omit("Usage", "UsageUpdatedAt").Save(a).Error == nil
+	return db.Omit("Usage", "UsageUpdatedAt", "EgressProxyID").Save(a).Error == nil
 }
 
 // UpdateAccountUsage 只更新额度，避免与账号刷新互相覆盖。

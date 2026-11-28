@@ -66,23 +66,28 @@ func EstimateRequestTokens(raw []byte) int {
 	}
 	if tools, ok := request["tools"].([]any); ok {
 		for _, item := range tools {
-			tool, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			if function, ok := tool["function"].(map[string]any); ok {
-				tool = function
-			}
-			total += estimateString(tool["name"]) + estimateString(tool["description"])
-			if schema, ok := tool["input_schema"]; ok {
-				total += estimateJSON(schema)
-			} else if schema, ok := tool["parameters"]; ok {
-				total += estimateJSON(schema)
-			}
+			total += EstimateToolTokens(item)
 		}
 	}
 	return max(1, total)
 }
+
+func EstimateToolTokens(item any) int {
+	tool, ok := item.(map[string]any)
+	if !ok {
+		return 0
+	}
+	if function, ok := tool["function"].(map[string]any); ok {
+		tool = function
+	}
+	total := estimateString(tool["name"]) + estimateString(tool["description"])
+	if schema, ok := tool["input_schema"]; ok {
+		return total + estimateJSON(schema)
+	}
+	return total + estimateJSON(tool["parameters"])
+}
+
+func EstimateContentTokens(value any) int { return estimateContent(value) }
 
 func estimateMessage(value any) int {
 	message, ok := value.(map[string]any)

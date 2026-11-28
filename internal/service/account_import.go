@@ -11,7 +11,23 @@ import (
 // ImportAccount 查询待导入凭据的组织，在同一账号锁内更新登录与目录，保留已有冷却。
 func ImportAccount(key string) (*repository.Account, error) {
 	proxy := config.Get().Proxy
-	client := NewClaudeAI(key, proxy, key)
+	// 已存凭据重导入时沿用已绑定出口；新凭据查询邮箱前尚无法确认账号，使用全局出口。
+	for _, account := range repository.LoadAccounts() {
+		if account.EgressProxyID == 0 || SessionKey(&account) != key {
+			continue
+		}
+		var err error
+		proxy, err = ResolveAccountEgress(&account)
+		if err != nil {
+			return nil, err
+		}
+		break
+	}
+	client, err := NewClaudeAI(key, proxy, key)
+	if err != nil {
+		return nil, err
+	}
+	defer client.client.CloseIdleConnections()
 	info, err := client.GetUserInfo()
 	if err != nil {
 		if upstreamRateLimit(err) != nil {

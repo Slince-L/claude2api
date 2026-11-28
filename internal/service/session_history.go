@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"claude2api/internal/config"
 )
@@ -48,17 +49,12 @@ func normalizeSessionHistory(raw json.RawMessage, images []string, scope string)
 					return nil, fmt.Errorf("图片编码需要重新检查")
 				}
 				identity := hashSession([]byte(scope))[:16]
-				ref := filepath.Join("attachments", identity, hashSession(bytes)+".bin")
-				path := filepath.Join(config.DataDir(), ref)
-				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				digest := hashSession(bytes)
+				ref := filepath.Join("attachments", identity, digest+".bin")
+				if err := storeSessionAttachment(filepath.Join(config.DataDir(), ref), bytes); err != nil {
 					return nil, err
 				}
-				if _, err := os.Stat(path); os.IsNotExist(err) {
-					if err = os.WriteFile(path, bytes, 0600); err != nil {
-						return nil, err
-					}
-				}
-				block["source"] = map[string]any{"type": "local_reference", "path": filepath.ToSlash(ref), "sha256": hashSession(bytes)}
+				block["source"] = map[string]any{"type": "local_reference", "path": filepath.ToSlash(ref), "sha256": digest}
 			}
 		}
 		message["content"] = content
@@ -69,6 +65,45 @@ func normalizeSessionHistory(raw json.RawMessage, images []string, scope string)
 		out = append(out, encoded)
 	}
 	return out, nil
+}
+
+var sessionAttachmentWriteMu sync.Mutex
+
+func storeSessionAttachment(path string, data []byte) error {
+	// 同一内容只写入和计量一次；文件写完整后才发布，避免并发续聊读取半截附件。
+	sessionAttachmentWriteMu.Lock()
+	defer sessionAttachmentWriteMu.Unlock()
+	info, err := os.Stat(path)
+	var previous int64
+	if err == nil {
+		previous = info.Size()
+		if info.Mode().IsRegular() && previous == int64(len(data)) {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".upload-*.bin")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	sessionAttachmentGrowth.Add(max(0, int64(len(data))-previous))
+	return nil
 }
 
 func hashSession(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }

@@ -16,7 +16,8 @@ func WithAccountRequest(email string, run func(*repository.Account) error) error
 	lease := clientFor(account, proxy)
 	lease.Lock()
 	defer lease.Unlock()
-	current, err := prepareAccountClient(lease, account, proxy, "", "")
+	// 镜像传输层按当前账号选择出口，这里只复核资格，不创建生成请求的客户端。
+	current, err := checkLockedAccount(lease, account.ID, "")
 	if err != nil {
 		return err
 	}

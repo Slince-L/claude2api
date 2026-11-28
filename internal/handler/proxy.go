@@ -78,7 +78,14 @@ var newProxy = buildReverseProxy()
 // buildReverseProxy 构造共享反代。
 func buildReverseProxy() *httputil.ReverseProxy {
 	rp := &httputil.ReverseProxy{
-		Transport:      service.NewProxyRoundTripper(),
+		Transport: service.NewProxyRoundTripper(func(r *http.Request) (uint, string, error) {
+			pc, _ := r.Context().Value(ctxKey{}).(*proxyCtx)
+			if pc == nil || pc.record == nil {
+				return 0, "", errors.New("请先选择账号")
+			}
+			proxy, err := service.ResolveAccountEgress(pc.record)
+			return pc.record.EgressProxyID, proxy, err
+		}),
 		FlushInterval:  -1,
 		Director:       proxyDirector,
 		ModifyResponse: proxyModifyResponse,
@@ -497,7 +504,7 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		return pc.upstreamErr
 	})
 	if err != nil && !forwarded {
-		status := http.StatusTooManyRequests
+		status := http.StatusBadGateway
 		var completion *service.CompletionError
 		if errors.As(err, &completion) && completion.StatusCode >= 400 {
 			status = completion.StatusCode
