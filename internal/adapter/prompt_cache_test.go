@@ -43,14 +43,37 @@ func TestSimulatedCachePreservesMinimumNormalInput(t *testing.T) {
 	prefixes := buildCachePrefixes([]string{"key", "chat", "model"}, raw)
 	total := prefixes[len(prefixes)-1].tokens
 	now := time.Now()
-	if read, written := cache.measure(prefixes, total, now); read != 0 || written != total-1 {
-		t.Fatalf("全部前缀创建时应保留 1 Token 普通输入：读取=%d 创建=%d", read, written)
+	if read, written := cache.measure(prefixes, total, now); read != 0 || written != total-2 {
+		t.Fatalf("全部前缀创建时应保留 2 Token 普通输入：读取=%d 创建=%d", read, written)
 	}
-	if read, written := cache.measure(prefixes, total, now); read != total-1 || written != 0 {
-		t.Fatalf("全部前缀命中时应保留 1 Token 普通输入：读取=%d 创建=%d", read, written)
+	if read, written := cache.measure(prefixes, total, now); read != total-2 || written != 0 {
+		t.Fatalf("全部前缀命中时应保留 2 Token 普通输入：读取=%d 创建=%d", read, written)
 	}
-	if read, written := cache.measure(prefixes, total+5, now); read != total || written != 0 {
-		t.Fatalf("已有普通输入时不应调整，也不能把新输入划入缓存：读取=%d 创建=%d", read, written)
+	if read, written := cache.measure(prefixes, total+1, now); read != total-1 || written != 0 {
+		t.Fatalf("普通输入只剩 1 Token 时应从命中量划回 1 Token：读取=%d 创建=%d", read, written)
+	}
+	for _, normalInput := range []int{2, 5} {
+		if read, written := cache.measure(prefixes, total+normalInput, now); read != total || written != 0 {
+			t.Fatalf("已有 %d Token 普通输入时应保留原拆分：读取=%d 创建=%d", normalInput, read, written)
+		}
+	}
+	if read, written := cache.measure(prefixes, 1, now); read+written != 0 {
+		t.Fatalf("总输入只有 1 Token 时应全部留给普通输入：读取=%d 创建=%d", read, written)
+	}
+}
+
+func TestMessagesSimulatedCacheAppliesMinimumToSavedUsage(t *testing.T) {
+	usage := repository.TextUsage{
+		InputTokens: 100, OutputTokens: 5, CacheCreationInputTokens: 9, CacheReadInputTokens: 90,
+		CacheUsageSource: "simulated",
+	}
+	wire := anthropicUsage(usage, true)
+	if wire["input_tokens"] != 2 || wire["cache_creation_input_tokens"] != 8 || wire["cache_read_input_tokens"] != 90 || wire["output_tokens"] != 5 {
+		t.Fatalf("旧快照应优先从缓存创建划回 1 Token：%v", wire)
+	}
+	wire = anthropicUsage(repository.TextUsage{InputTokens: 1}, false)
+	if wire["input_tokens"] != 1 {
+		t.Fatalf("关闭模拟缓存时应保留普通输入估算：%v", wire)
 	}
 }
 

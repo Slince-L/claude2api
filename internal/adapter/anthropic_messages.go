@@ -326,9 +326,14 @@ func (output *messageOutput) stop(reason string, usage repository.TextUsage) {
 func anthropicUsage(usage repository.TextUsage, simulateCache bool) gin.H {
 	result := gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens + usage.ThinkingTokens}
 	if simulateCache {
-		result["cache_creation_input_tokens"] = usage.CacheCreationInputTokens
-		result["cache_read_input_tokens"] = usage.CacheReadInputTokens
-		result["input_tokens"] = max(0, usage.InputTokens-usage.CacheCreationInputTokens-usage.CacheReadInputTokens)
+		read, written := usage.CacheReadInputTokens, usage.CacheCreationInputTokens
+		if usage.CacheUsageSource == "simulated" {
+			// 历史会话重放可能沿用旧快照，响应使用当前拆分规则。
+			read, written = capSimulatedCacheUsage(usage.InputTokens, read+written, read)
+		}
+		result["cache_creation_input_tokens"] = written
+		result["cache_read_input_tokens"] = read
+		result["input_tokens"] = max(0, usage.InputTokens-read-written)
 	}
 	return result
 }

@@ -119,7 +119,7 @@ sqlite3 data/app.db < migrations/20261029_add_account_usage.sql
 
 兼容接口的 `output_tokens` / `completion_tokens` 包含回答、工具参数和可见思考，不把本地添加的 Markdown 包装或提示计入模型输出。Chat 流式请求可用 `stream_options.include_usage: true` 接收最终用量；Messages 流式在 `message_delta.usage` 返回最终用量。
 
-「系统管理 → Messages 模拟缓存」默认关闭。开启后，带 `cache_control` 的请求按前缀与有效期本地估算 `cache_creation_input_tokens` 和 `cache_read_input_tokens`，并以 `X-Claude2API-Cache-Usage: simulated` 标记来源。兼容响应的普通输入与两类缓存相加等于原来的总输入；只有普通输入会变为零时，才从缓存项中保留 1 Token 作为普通输入。未提供缓存标记时，暂不自动建立断点。此功能只提供计量兼容，不代表上游缓存命中、折扣或推理量减少。
+「系统管理 → Messages 模拟缓存」默认关闭。开启后，带 `cache_control` 的请求按前缀与有效期本地估算 `cache_creation_input_tokens` 和 `cache_read_input_tokens`，并以 `X-Claude2API-Cache-Usage: simulated` 标记来源。兼容响应的普通输入与两类缓存相加等于原来的总输入。普通输入不足 2 Token 时，优先从模拟缓存创建量划回，直到普通输入达到 2 或缓存项用尽。未提供缓存标记时，暂不自动建立断点。此功能只提供计量兼容，不代表上游缓存命中、折扣或推理量减少。
 
 API 调用和镜像对话的统计独立保存在 `usage_records`，按账号、模型和调用来源关联；删除或清理调用日志不会删除用量记录。API 调用的记录范围是一轮公开请求，镜像的记录范围是一轮 completion 请求，不回填升级前未记录的历史。账号详情显示全时段累计用量。
 

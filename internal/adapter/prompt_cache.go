@@ -204,16 +204,13 @@ func (cache *promptCache) measure(prefixes []cachePrefix, total int, now time.Ti
 			cache.entries[prefix.digest] = cache.lru.PushFront(entry)
 		}
 	}
-	covered = min(covered, total)
+	return capSimulatedCacheUsage(total, covered, read)
+}
+
+func capSimulatedCacheUsage(total, covered, read int) (int, int) {
+	const minNormalInput = 2
+	// 优先缩减缓存创建量，创建量用完后再缩减缓存读取量。
+	covered = min(covered, max(0, total-minNormalInput))
 	read = min(read, covered)
-	written = covered - read
-	// 只有普通输入为零时才从模拟缓存挪出 1 Token，兼容不应用零值用量的流式客户端。
-	if covered == total {
-		if written > 0 {
-			written--
-		} else {
-			read--
-		}
-	}
-	return read, written
+	return read, covered - read
 }
